@@ -159,9 +159,6 @@ def stage(args):
         copy(default_extensions, extensions)
     for name in ("krypton_ui.dll", "Microsoft.WindowsAppRuntime.Bootstrap.dll"):
         copy(browser / name, version / name)
-    for name in ("hr_classic.png", "hr_compact.png", "hr_dyn.png", "vt_compact.png",
-                 "vt_sidebar.png", "vt_sidebar_title.png"):
-        copy(browser / "assets/settings" / name, version / "assets/settings" / name)
     # The browser loads these libraries by path, so PE import scanning cannot
     # discover them. Native setup moves the version directory as a unit.
     for binaries, components in (

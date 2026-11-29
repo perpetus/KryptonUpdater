@@ -20,7 +20,9 @@
 #include <format>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <sstream>
+#include <string_view>
 #include <vector>
 
 namespace kr::updater::windows {
@@ -286,78 +288,118 @@ std::expected<void, std::string> WaitForBrowserExit(const fs::path &application,
     // while the download or a previous process was still running.
   }
 }
-bool ExecutablesUnlocked(const ChromiumInstallation &installation) {
+struct LockedExecutable {
+  fs::path file;
+  DWORD error{};
+};
+std::optional<LockedExecutable>
+FindLockedExecutable(const ChromiumInstallation &installation) {
   std::vector<Handle> files;
   for (const auto &file :
        {installation.application / "chrome.exe",
         installation.application / installation.version / "chrome.dll"}) {
-    Handle handle(CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-    if (handle.get() == INVALID_HANDLE_VALUE)
-      return false;
-    files.push_back(std::move(handle));
+    const auto opened =
+        CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (opened == INVALID_HANDLE_VALUE)
+      return LockedExecutable{file, GetLastError()};
+    files.emplace_back(opened);
   }
-  return true;
+  return std::nullopt;
 }
+bool ExecutablesUnlocked(const ChromiumInstallation &installation) {
+  return !FindLockedExecutable(installation);
+}
+// Restart Manager names only user-mode processes that still hold the file.
+// Kernel-mode opens and handles closed before the query are not reported.
+std::string DescribeLockOwners(const fs::path &file) {
+  DWORD session{};
+  wchar_t key[CCH_RM_SESSION_KEY + 1]{};
+  if (RmStartSession(&session, 0, key) != ERROR_SUCCESS)
+    return "lock owners unavailable";
+  struct Session {
+    DWORD value;
+    ~Session() { RmEndSession(value); }
+  } owner{session};
+  LPCWSTR path = file.c_str();
+  UINT needed{}, count{};
+  DWORD reboot{};
+  if (RmRegisterResources(session, 1, &path, 0, nullptr, 0, nullptr) !=
+      ERROR_SUCCESS)
+    return "lock owners unavailable";
+  const auto query = RmGetList(session, &needed, &count, nullptr, &reboot);
+  if (query == ERROR_SUCCESS)
+    return "no lock owner reported";
+  if (query != ERROR_MORE_DATA || !needed || needed > 1024)
+    return "lock owners unavailable";
+  std::vector<RM_PROCESS_INFO> owners(needed);
+  count = needed;
+  if (RmGetList(session, &needed, &count, owners.data(), &reboot) !=
+      ERROR_SUCCESS)
+    return "lock owners changed";
+  std::string names;
+  for (UINT index = 0; index < count; ++index) {
+    const auto &owner_info = owners[index];
+    const std::wstring_view service(owner_info.strServiceShortName);
+    const std::wstring_view name =
+        service.empty() ? std::wstring_view(owner_info.strAppName) : service;
+    if (!names.empty())
+      names += ", ";
+    for (const wchar_t ch : name)
+      names.push_back(ch > 31 && ch < 127 ? static_cast<char>(ch) : '?');
+    names += std::format(" ({})", owner_info.Process.dwProcessId);
+  }
+  return "held by " + names;
+}
+// Security scanners and the shell can open the executables for a moment after
+// the browser exits. Re-check for a bounded grace period instead of failing on
+// the first sharing violation; a browser that starts again resets the period.
+constexpr auto kExecutableLockGrace = std::chrono::seconds(30);
+constexpr auto kFirstLockRecheck = std::chrono::milliseconds(50);
+constexpr auto kLongestLockRecheck = std::chrono::milliseconds(1000);
 std::expected<void, std::string>
 WaitForExecutableLocks(const ChromiumInstallation &installed,
                        const fs::path &cache) {
+  using Clock = std::chrono::steady_clock;
   for (;;) {
     if (const auto exited = WaitForBrowserExit(installed.application, cache);
         !exited)
       return std::unexpected(exited.error());
-    if (ExecutablesUnlocked(installed))
-      return {};
-    DWORD session{};
-    wchar_t key[CCH_RM_SESSION_KEY + 1]{};
-    if (RmStartSession(&session, 0, key) != ERROR_SUCCESS)
-      return std::unexpected("Could not identify executable lock owners. The "
-                             "update remains staged.");
-    struct Session {
-      DWORD value;
-      ~Session() { RmEndSession(value); }
-    } owner{session};
-    const auto executable = installed.application / "chrome.exe";
-    const auto library =
-        installed.application / installed.version / "chrome.dll";
-    std::array<LPCWSTR, 2> paths{executable.c_str(), library.c_str()};
-    if (RmRegisterResources(session, static_cast<UINT>(paths.size()),
-                            paths.data(), 0, nullptr, 0,
-                            nullptr) != ERROR_SUCCESS)
-      return std::unexpected("Could not inspect browser executable locks.");
-    UINT needed{}, count{};
-    DWORD reboot{};
-    const auto query = RmGetList(session, &needed, &count, nullptr, &reboot);
-    if (query != ERROR_MORE_DATA || !needed || needed > 1024)
-      return std::unexpected("Browser files remain locked. The update is "
-                             "retained for the next startup.");
-    std::vector<RM_PROCESS_INFO> owners(needed);
-    count = needed;
-    if (RmGetList(session, &needed, &count, owners.data(), &reboot) !=
-        ERROR_SUCCESS)
-      return std::unexpected(
-          "Executable lock ownership changed. The update remains staged.");
-    std::vector<Handle> processes;
-    for (UINT index = 0; index < count; ++index) {
-      const auto &identity = owners[index].Process;
-      Handle process(
-          OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
-                      identity.dwProcessId));
-      if (!process)
-        continue;
-      FILETIME created{}, exited{}, kernel{}, user{};
-      if (GetProcessTimes(process.get(), &created, &exited, &kernel, &user) &&
-          CompareFileTime(&created, &identity.ProcessStartTime) == 0)
-        processes.push_back(std::move(process));
-    }
-    if (processes.empty())
-      return std::unexpected("The file lock owner cannot be waited on. The "
-                             "update remains staged.");
-    Log(cache, "Waiting for executable lock-owner process exit notifications.");
-    for (const auto &process : processes)
-      if (WaitForSingleObject(process.get(), INFINITE) != WAIT_OBJECT_0)
+    const auto closed = Clock::now();
+    auto delay = std::chrono::milliseconds(kFirstLockRecheck);
+    bool restarted = false;
+    while (!restarted) {
+      const auto locked = FindLockedExecutable(installed);
+      const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+          Clock::now() - closed);
+      if (!locked) {
+        if (waited >= kFirstLockRecheck)
+          Log(cache, std::format("Browser executable locks cleared {} ms after "
+                                 "the browser closed.",
+                                 waited.count()));
+        return {};
+      }
+      if (locked->error == ERROR_FILE_NOT_FOUND ||
+          locked->error == ERROR_PATH_NOT_FOUND)
         return std::unexpected(
-            "Could not wait for the executable lock owner to exit.");
+            "The installation changed; the update remains staged.");
+      if (waited >= kExecutableLockGrace) {
+        Log(cache,
+            std::format("{} stayed locked for {} ms after the browser closed "
+                        "(error {}; {}).",
+                        locked->file.filename().string(), waited.count(),
+                        locked->error, DescribeLockOwners(locked->file)));
+        return std::unexpected("Browser files remain locked. The update is "
+                               "retained for the next startup.");
+      }
+      Sleep(static_cast<DWORD>(
+          std::min(delay, kExecutableLockGrace - waited).count()));
+      delay = std::min(delay * 2, kLongestLockRecheck);
+      const auto processes = BrowserProcesses(installed.application);
+      if (!processes)
+        return std::unexpected(processes.error());
+      restarted = !processes->empty();
+    }
   }
 }
 struct UpdateObserver final : IUpdaterObserver {
@@ -639,8 +681,11 @@ RunWorker(const BackgroundUpdateOptions &options,
          "The verified update will install when Krypton closes.");
   if (options.download_only)
     return "The signed update is downloaded and staged: " + release->version;
-  if (const auto waited = WaitForExecutableLocks(installed, cache); !waited)
+  if (const auto waited = WaitForExecutableLocks(installed, cache); !waited) {
+    // The update stays staged; still reopen a browser the user relaunched.
+    FinishRequestedRelaunch(cache, installed.application);
     return std::unexpected(waited.error());
+  }
   // Registration may have changed while waiting for a different installer.
   const auto current_install = FindChromiumInstallation();
   if (!current_install || current_install->application != installed.application)
@@ -668,9 +713,11 @@ RunWorker(const BackgroundUpdateOptions &options,
     return std::unexpected(
         "The pending release changed while waiting to apply it.");
   release = refreshed;
-  if (!ExecutablesUnlocked(*current_install))
+  if (!ExecutablesUnlocked(*current_install)) {
+    FinishRequestedRelaunch(cache, current_install->application);
     return std::unexpected("Browser files are still locked. The update remains "
                            "staged for the next startup.");
+  }
   const auto archive = packages / (release->full.sha256 + ".7z");
   if (!FileMatches(archive, release->full.size, release->full.sha256))
     return std::unexpected(

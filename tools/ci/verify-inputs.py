@@ -53,10 +53,7 @@ def main():
         raise ValueError('Browser artifact lacks required packaging inputs')
     if digest(runtime / 'abi.h') != manifest['abi_sha256']:
         raise ValueError('UI artifact C ABI hash mismatch')
-    expected_files = {'krypton_ui.dll', 'Microsoft.WindowsAppRuntime.Bootstrap.dll',
-                      *(f'assets/settings/{name}.png' for name in (
-                          'hr_classic', 'hr_compact', 'hr_dyn', 'vt_compact',
-                          'vt_sidebar', 'vt_sidebar_title'))}
+    expected_files = {'krypton_ui.dll', 'Microsoft.WindowsAppRuntime.Bootstrap.dll'}
     if set(manifest['files']) != expected_files:
         raise ValueError('Incomplete UI runtime manifest')
     for name, expected in manifest['files'].items():
