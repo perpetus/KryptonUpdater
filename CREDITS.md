@@ -11,8 +11,8 @@ licensed under [GPL-3.0](LICENSE). Third-party code retains its own licenses.
 - **Helium and helium-windows**, by imput and their contributors, provide the
   upstream browser build layers used by Krypton. Their original notices remain
   with the browser sources.
-- **POCO C++ Libraries** provide archive and JSON functionality. POCO is used
-  under the [Boost Software License](licenses/Poco-LICENSE.txt).
+- **POCO C++ Libraries 1.15.4** provide archive and JSON functionality. POCO
+  is used under the [Boost Software License](licenses/Poco-LICENSE.txt).
 - **tinf**, by Jørgen Ibsen and contributors, provides the small DEFLATE
   implementation on which the compatible inflater is based. Its
   [zlib license](licenses/tinf-LICENSE.txt) is retained.

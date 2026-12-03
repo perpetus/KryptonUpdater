@@ -10,13 +10,13 @@ runs:
     - uses: actions/checkout@v7.0.1
       with:
         repository: microsoft/vcpkg
-        ref: 58613d018f126ccaa9dac9a02b11142cb0f4f4ea
+        ref: 9eec002df1cd109f8f104cd966a763daf9751489
         path: vcpkg
         persist-credentials: false
     - uses: actions/cache@v6.1.0
       with:
         path: ${{ runner.temp }}/vcpkg-binaries
-        key: windows-2025-vs2026-poco-static-58613d018f126ccaa9dac9a02b11142cb0f4f4ea-v1
+        key: windows-2025-vs2026-poco-static-9eec002df1cd109f8f104cd966a763daf9751489-v1
     - name: Build static dependencies
       shell: pwsh
       run: |
