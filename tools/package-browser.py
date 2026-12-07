@@ -12,6 +12,7 @@ import struct
 import subprocess
 
 from release_signing import add_key_arguments, read_signing_key, signature
+from runtime_fonts import FONT_FILES, verify_fonts
 
 
 
@@ -159,6 +160,10 @@ def stage(args):
         copy(default_extensions, extensions)
     for name in ("krypton_ui.dll", "Microsoft.WindowsAppRuntime.Bootstrap.dll"):
         copy(browser / name, version / name)
+    verify_fonts(browser)
+    for name in FONT_FILES:
+        copy(browser / name, version / name)
+    verify_fonts(version)
     # The browser loads these libraries by path, so PE import scanning cannot
     # discover them. Native setup moves the version directory as a unit.
     for binaries, components in (

@@ -8,6 +8,11 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from runtime_fonts import FONT_FILES, verify_fonts
 
 
 def digest(path):
@@ -53,9 +58,12 @@ def main():
         raise ValueError('Browser artifact lacks required packaging inputs')
     if digest(runtime / 'abi.h') != manifest['abi_sha256']:
         raise ValueError('UI artifact C ABI hash mismatch')
-    expected_files = {'krypton_ui.dll', 'Microsoft.WindowsAppRuntime.Bootstrap.dll'}
+    expected_files = {'krypton_ui.dll', 'Microsoft.WindowsAppRuntime.Bootstrap.dll',
+                      *FONT_FILES}
     if set(manifest['files']) != expected_files:
         raise ValueError('Incomplete UI runtime manifest')
+    verify_fonts(runtime)
+    verify_fonts(browser / 'out/Default')
     for name, expected in manifest['files'].items():
         if (digest(runtime / name) != expected
                 or record['files'].get(f'out/Default/{name}') != expected
