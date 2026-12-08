@@ -1,9 +1,12 @@
 #include "krypton/updater/windows/chromium_install.hpp"
+#include "krypton/updater/manifest_verifier.hpp"
 
 #include "krypton/updater/release_manifest.hpp"
+#include "krypton/updater/windows/install_cleanup.hpp"
 
 #include "krypton/updater/windows/legacy_uninstall.hpp"
 #include "krypton/updater/windows/locked_file.hpp"
+#include "krypton/updater/windows/native_package_archive.hpp"
 #include "krypton/updater/windows/payload_runner.hpp"
 #include "krypton/updater/windows/release_security.hpp"
 
@@ -254,20 +257,25 @@ std::wstring ChromiumUninstallArguments() {
 
 std::expected<std::filesystem::path, std::string>
 InstallChromiumBrowser(const std::filesystem::path &package,
+                       const ManifestEntry &signed_archive,
                        const ChromiumInstallOptions &options) {
   const auto version = PackageVersion(package);
   const auto setup = package / "setup.exe";
-  const auto archive = package / "helium.7z";
-  if (version.empty() || !std::filesystem::is_regular_file(setup) ||
-      !std::filesystem::is_regular_file(archive))
+  const auto archive_name = signed_archive.relative_path;
+  if (version.empty() || (archive_name != kNativePackageArchive &&
+                          archive_name != kBridgePackageArchive))
     return std::unexpected(
         "The native Chromium installation package is incomplete.");
+  const auto archive = package / archive_name;
   auto setup_lock =
       VerifyNativeSetup(setup, package / "KryptonPackage.manifest");
   if (!setup_lock)
     return std::unexpected(
         "Krypton's native setup signature could not be verified.");
-  const auto preferences = package / "initial_preferences.json";
+  const auto workspace = TemporaryInstallDirectory::Create();
+  if (!workspace)
+    return std::unexpected(workspace.error());
+  const auto preferences = workspace->path() / "initial_preferences.json";
   const bool legacy_version_migration =
       IsLegacyVersionMigration(package, version);
   {
@@ -281,6 +289,10 @@ InstallChromiumBrowser(const std::filesystem::path &package,
       return std::unexpected(
           "Could not write the browser installation preferences.");
   }
+  const auto archive_lock = LockFileForVerification(archive);
+  if (!archive_lock ||
+      !FileMatches(archive, signed_archive.size_bytes, signed_archive.sha256))
+    return std::unexpected("The native archive changed before setup could read it.");
   std::uint32_t exit_code = 0;
   if (!PayloadRunner::RunExe(setup,
                              ChromiumInstallArguments(archive, preferences),

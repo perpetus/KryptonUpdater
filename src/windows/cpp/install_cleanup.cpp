@@ -1,9 +1,10 @@
 #include "krypton/updater/windows/install_cleanup.hpp"
+#include "krypton/updater/windows/canonical_payload.hpp"
+#include "krypton/updater/windows/content_update.hpp"
 
 #include "krypton/updater/release_manifest.hpp"
 #include "krypton/updater/windows/chromium_install.hpp"
 #include "krypton/updater/windows/release_security.hpp"
-#include "krypton/updater/windows/release_trust.hpp"
 #include "krypton/updater/windows/version_manager.hpp"
 
 // clang-format off
@@ -100,10 +101,38 @@ std::string CurrentPackage(const fs::path &cache, std::string_view version) {
           std::chrono::system_clock::now().time_since_epoch())
           .count());
   const auto release =
-      ParseSignedRelease(metadata, kReleaseRepository, now, true);
+      ParseAnySignedRelease(metadata, now, true);
   return release && release->version == version ? release->full.sha256
                                                 : std::string{};
 }
+void CleanupUnusedLegacyPackages(const fs::path &cache, std::string_view installed_hash) {
+  std::error_code error;
+  if (fs::exists(cache / "pending.signed", error) || error)
+    return;
+  const std::wstring installed(installed_hash.begin(), installed_hash.end());
+  const auto packages = cache / "packages";
+  std::vector<fs::path> remove;
+  Children(packages, [&](const fs::directory_entry &entry) {
+    const auto name = entry.path().filename().wstring();
+    if (name.size() <= 64 || !Digest(std::wstring_view(name).substr(0, 64)))
+      return;
+    const std::wstring_view suffix(name.data() + 64, name.size() - 64);
+    const auto identity = name.substr(0, 64);
+    std::error_code lookup;
+    const auto worker_artifact =
+        suffix == L".7z.manifest.json" || suffix == L".7z.manifest.json.sig" ||
+        suffix == L".delta" || suffix == L".delta.part" ||
+        (fs::exists(packages / (identity + L".7z.manifest.json"), lookup) && !lookup);
+    if ((suffix == L".7z" || suffix == L".7z.manifest.json" ||
+         suffix == L".7z.manifest.json.sig" || suffix == L".delta" ||
+         suffix == L".7z.part" || suffix == L".delta.part") &&
+        (identity == installed || worker_artifact || Stale(entry)))
+      remove.push_back(entry.path());
+  });
+  for (const auto &path : remove)
+    (void)VersionManager::RemoveOwnedFile(packages, path);
+}
+
 void CleanupPackages(const fs::path &cache,
                      std::string_view installed_package) {
   std::error_code error;
@@ -173,6 +202,49 @@ void CleanupWorkers(const fs::path &cache,
       (void)VersionManager::RemoveOwnedDirectory(workers, entry.path());
   });
 }
+void CleanupWorkspaces(const fs::path &parent) {
+  Children(parent, [&](const fs::directory_entry &entry) {
+    const auto name = entry.path().filename().wstring();
+    GUID identifier{};
+    if (name.starts_with(L"KryptonSetup-") && name.size() == 51 &&
+        SUCCEEDED(CLSIDFromString(name.c_str() + 13, &identifier)) &&
+        Stale(entry))
+      (void)VersionManager::RemoveOwnedDirectory(parent, entry.path());
+  });
+}
+
+void CleanupPendingPayloads(const fs::path &cache) {
+  std::string pending_identity;
+  std::error_code error;
+  const auto pending = cache / "pending.signed";
+  if (fs::exists(pending, error)) {
+    const auto envelope = ReadBoundedFile(pending, 16 * 1024 * 1024 + 64);
+    if (!envelope || envelope->size() <= 64)
+      return;
+    const auto proof = std::string_view(*envelope).substr(0, 64);
+    const auto bytes = std::string_view(*envelope).substr(64);
+    if (!VerifyReleaseSignature(bytes, proof))
+      return;
+    const auto now = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+    const auto release = ParseAnySignedRelease(bytes, now, true);
+    if (!release)
+      return;
+    if (release->schema == 2 && release->expires > now)
+      pending_identity = ManifestIdentity(release->package_manifest);
+  } else if (error) {
+    return;
+  }
+  const auto root = cache / "pending-payload";
+  const std::wstring keep(pending_identity.begin(), pending_identity.end());
+  Children(root, [&](const fs::directory_entry &entry) {
+    const auto name = entry.path().filename().wstring();
+    if (name != keep && Digest(name) && Stale(entry))
+      (void)VersionManager::RemoveOwnedDirectory(root, entry.path());
+  });
+}
+
 void CleanupStaging(const fs::path &application) {
   Children(application, [&](const fs::directory_entry &entry) {
     const auto name = entry.path().filename().u8string();
@@ -211,18 +283,16 @@ TemporaryInstallDirectory::Create() {
   auto parent = fs::path(temporary.data()).lexically_normal();
   if (!parent.has_filename() && parent != parent.root_path())
     parent = parent.parent_path();
+  return CreateIn(parent);
+}
+
+std::expected<TemporaryInstallDirectory, std::string>
+TemporaryInstallDirectory::CreateIn(const fs::path &parent) {
   const auto parent_lock = LockPlainDirectory(parent);
   if (!parent_lock || !VersionManager::IsPlainDirectory(parent))
     return std::unexpected(
         "The installer temporary directory is not a regular directory.");
-  Children(parent, [&](const fs::directory_entry &entry) {
-    const auto name = entry.path().filename().wstring();
-    GUID identifier{};
-    if (name.starts_with(L"KryptonSetup-") && name.size() == 51 &&
-        SUCCEEDED(CLSIDFromString(name.c_str() + 13, &identifier)) &&
-        Stale(entry))
-      (void)VersionManager::RemoveOwnedDirectory(parent, entry.path());
-  });
+  CleanupWorkspaces(parent);
   GUID identifier{};
   std::array<wchar_t, 39> name{};
   if (FAILED(CoCreateGuid(&identifier)) ||
@@ -253,10 +323,12 @@ void CleanupInstallArtifacts(const fs::path &application,
     const auto cache = application.parent_path() / "Update";
     if (!VersionManager::IsPlainDirectory(cache))
       return;
-    const auto current = installed_package.empty()
-                             ? CurrentPackage(cache, installed->version)
-                             : std::string(installed_package);
-    CleanupPackages(cache, current);
+    CleanupWorkspaces(cache);
+    CleanupPendingPayloads(cache);
+    if (installed_package.empty())
+      CleanupUnusedLegacyPackages(cache, CurrentPackage(cache, installed->version));
+    else
+      CleanupPackages(cache, installed_package);
     CleanupWorkers(cache, *installed);
   } catch (...) {
     // Best-effort cleanup must not turn a confirmed install into a failure.

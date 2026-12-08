@@ -12,6 +12,8 @@ class TemporaryInstallDirectory {
 public:
   [[nodiscard]] static std::expected<TemporaryInstallDirectory, std::string>
   Create();
+  [[nodiscard]] static std::expected<TemporaryInstallDirectory, std::string>
+  CreateIn(const std::filesystem::path &parent);
   ~TemporaryInstallDirectory();
   TemporaryInstallDirectory(const TemporaryInstallDirectory &) = delete;
   TemporaryInstallDirectory &

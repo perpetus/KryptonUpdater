@@ -1,6 +1,8 @@
 #include "krypton/updater/windows/prerequisites.hpp"
 
+#include "krypton/updater/manifest_verifier.hpp"
 #include "krypton/updater/windows/authenticode_verifier.hpp"
+#include "krypton/updater/windows/release_security.hpp"
 
 // clang-format off
 #include <windows.h>
@@ -170,7 +172,8 @@ std::string_view Name(PrerequisiteKind kind) {
 
 std::expected<std::uint32_t, std::string>
 InstallPrerequisite(const PrerequisiteRequirement &requirement, bool silent,
-                    const PrerequisiteProgress &progress) {
+                    const PrerequisiteProgress &progress,
+                    const ManifestEntry *signed_installer) {
   // Deny writes and replacement between signature verification and execution,
   // including while an elevated Microsoft installer is running.
   Handle source(CreateFileW(requirement.installer.c_str(), GENERIC_READ,
@@ -181,6 +184,10 @@ InstallPrerequisite(const PrerequisiteRequirement &requirement, bool silent,
     return std::unexpected(std::format("Could not open the {} installer ({}).",
                                        Name(requirement.kind), GetLastError()));
   }
+  if (signed_installer && !FileMatches(requirement.installer,
+                                         signed_installer->size_bytes,
+                                         signed_installer->sha256))
+    return std::unexpected("The prerequisite no longer matches its signed inventory.");
   const auto signature = AuthenticodeVerifier::Verify(
       requirement.installer, {.expected_publisher = L"Microsoft Corporation",
                               .allow_unsigned_dev = false,
@@ -259,7 +266,9 @@ std::expected<void, std::string>
 EnsureBrowserPrerequisites(const std::filesystem::path &payload_directory,
                            bool silent,
                            const PrerequisiteOperations *operations,
-                           const PrerequisiteProgress &progress) {
+                           const PrerequisiteProgress &progress,
+                           const PrerequisiteFetch &fetch,
+                           const ManifestVerifier *inventory, bool prepare_only) {
   std::error_code error;
   const auto payload =
       std::filesystem::absolute(payload_directory, error).lexically_normal();
@@ -298,10 +307,22 @@ EnsureBrowserPrerequisites(const std::filesystem::path &payload_directory,
                       : NativeAvailable(nullptr, requirement, payload);
   };
   for (const auto &requirement : requirements) {
-    if (!std::filesystem::is_regular_file(requirement.installer, error))
+    const bool local = std::filesystem::is_regular_file(requirement.installer, error);
+    if (!local && !fetch)
       return std::unexpected(
           std::format("The package is missing {}.", Name(requirement.kind)));
     if (available(requirement))
+      continue;
+    if (!local) {
+      const auto result = fetch(requirement.installer);
+      if (!result)
+        return std::unexpected(result.error());
+    }
+    const auto path = requirement.installer.lexically_relative(payload).generic_string();
+    const auto *signed_installer = inventory ? inventory->GetEntry(path) : nullptr;
+    if (inventory && !signed_installer)
+      return std::unexpected("The prerequisite is absent from the signed inventory.");
+    if (prepare_only)
       continue;
     if (progress)
       progress(std::format("Installing {}. Approve Windows setup if prompted.",
@@ -309,7 +330,7 @@ EnsureBrowserPrerequisites(const std::filesystem::path &payload_directory,
     const auto result =
         operations
             ? operations->install(operations->context, requirement, silent)
-            : InstallPrerequisite(requirement, silent, progress);
+            : InstallPrerequisite(requirement, silent, progress, signed_installer);
     if (!result)
       return std::unexpected(result.error());
 

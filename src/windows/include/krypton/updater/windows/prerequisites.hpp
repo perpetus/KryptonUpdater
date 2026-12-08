@@ -8,6 +8,10 @@
 #include <string>
 #include <string_view>
 
+namespace kr::updater {
+class ManifestVerifier;
+}
+
 namespace kr::updater::windows {
 
 enum class PrerequisiteKind { kVisualCpp, kWindowsAppRuntime };
@@ -31,11 +35,16 @@ struct PrerequisiteOperations {
 // Called on the installer worker after extraction and SHA-256 verification,
 // before committing a browser version or offering to launch it.
 using PrerequisiteProgress = std::function<void(std::string_view)>;
+using PrerequisiteFetch = std::function<std::expected<void, std::string>(
+    const std::filesystem::path &path)>;
 
 [[nodiscard]] std::expected<void, std::string>
 EnsureBrowserPrerequisites(const std::filesystem::path &payload, bool silent,
                            const PrerequisiteOperations *operations = nullptr,
-                           const PrerequisiteProgress &progress = {});
+                           const PrerequisiteProgress &progress = {},
+                           const PrerequisiteFetch &fetch = {},
+                           const ManifestVerifier *inventory = nullptr,
+                           bool prepare_only = false);
 
 // Read-only capability check used by packaging diagnostics.
 [[nodiscard]] std::expected<void, std::string>

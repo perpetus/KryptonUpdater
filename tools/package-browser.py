@@ -11,6 +11,7 @@ import shutil
 import struct
 import subprocess
 
+from delivery_archives import NATIVE_ARCHIVE, write_bridge, write_delivery, write_native_archive, write_stored_target
 from release_signing import add_key_arguments, read_signing_key, signature
 from runtime_fonts import FONT_FILES, verify_fonts
 
@@ -240,14 +241,9 @@ def stage(args):
                      for item in sorted(chrome.rglob("*")) if item.is_file()]
     (work / "chromium-files.manifest.json").write_text(
         json.dumps({"version": browser_version, "files": runtime_files}, indent=2), encoding="utf-8")
-    native_archive = payload / "helium.7z"
-    # Chromium's inner archive is a stored 7z. Its native reader is not the
-    # full 7-Zip decoder and cannot unpack the default LZMA2 compression.
-    # Compression belongs to the verified outer delivery archive.
-    subprocess.run([args.seven_zip, "a", "-t7z", "-mx=0", "-ms=off", "-mmt=8", "-y",
-                    str(native_archive), "Helium-bin"], cwd=source, check=True,
-                   stdout=subprocess.DEVNULL)
-    subprocess.run([args.seven_zip, "t", str(native_archive)], check=True, stdout=subprocess.DEVNULL)
+    # Store the already-compressed native payload in the delivery archive.
+    write_native_archive(args.seven_zip, source, payload / NATIVE_ARCHIVE,
+                         stored_resource=f"Helium-bin/{browser_version}/resources.pak")
     (payload / "chromium-install.manifest").write_text(
         f"[Chromium]\nBrowserVersion={browser_version}\n", encoding="ascii")
 
@@ -258,25 +254,15 @@ def stage(args):
     for name in ("requirements.manifest", "vc_redist.x64.exe", "WindowsAppRuntimeInstall-x64.exe"):
         copy(args.prerequisites_dir / name, payload / "prerequisites" / name)
 
-    components = browser_version.split(".")
-    install_version = ".".join(components[:3]) + "-dev." + components[3]
-    files = [{"path": item.relative_to(payload).as_posix(), "sha256": digest(item),
-              "size": item.stat().st_size}
-             for item in sorted(payload.rglob("*")) if item.is_file()]
-    archive = work / "browser.7z"
-    manifest = Path(str(archive) + ".manifest.json")
-    manifest.write_text(json.dumps({"version": install_version, "files": files}, indent=2), encoding="utf-8")
-    signature("sign", manifest, args.key_path, hosted_key)
-    subprocess.run([args.seven_zip, "a", "-t7z", "-mx=3", "-ms=off", "-mmt=8", "-y",
-                    str(archive), "."], cwd=payload, check=True, stdout=subprocess.DEVNULL)
-    subprocess.run([args.seven_zip, "t", str(archive)], check=True, stdout=subprocess.DEVNULL)
-    result = {"browser_version": browser_version, "install_version": install_version,
-              "manifest_signature": str(manifest) + ".sig",
-              "archive": str(archive), "manifest": str(manifest), "file_count": len(files),
-              "runtime_file_count": len(runtime_files), "format": "chromium",
-              "uncompressed_bytes": sum(item["size"] for item in files),
-              "archive_bytes": archive.stat().st_size, "archive_sha256": digest(archive)}
-    (work / "package.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    result = write_delivery(args.seven_zip, work, payload, browser_version,
+                            len(runtime_files), digest, args.key_path, hosted_key)
+    if args.stored_delta_target:
+        result["stored_target"] = write_stored_target(
+            args.seven_zip, work, source, result, digest, args.key_path, hosted_key)
+        (work / "package.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    if args.bridge:
+        write_bridge(args.seven_zip, work, source, payload, browser_version,
+                     len(runtime_files), digest, args.key_path, hosted_key)
     print(json.dumps(result))
 
 
@@ -287,6 +273,10 @@ def main():
     for name in ("browser-dir", "work-dir", "uninstaller", "updater", "prerequisites-dir"):
         staging.add_argument("--" + name, type=Path, required=True)
     staging.add_argument("--seven-zip", default="7z")
+    staging.add_argument("--bridge", action="store_true",
+                         help="Also build the one-time legacy delivery archive")
+    staging.add_argument("--stored-delta-target", action="store_true",
+                         help="Prepare a signed stored native archive for delta reconstruction")
     add_key_arguments(staging)
     verification = commands.add_parser("verify-embedded")
     verification.add_argument("--installer", type=Path, required=True)

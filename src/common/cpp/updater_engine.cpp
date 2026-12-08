@@ -8,8 +8,10 @@
 #ifdef _WIN32
 #include "krypton/updater/windows/authenticode_verifier.hpp"
 #include "krypton/updater/windows/chromium_install.hpp"
+#include "krypton/updater/windows/content_update.hpp"
 #include "krypton/updater/windows/http_downloader.hpp"
 #include "krypton/updater/windows/install_cleanup.hpp"
+#include "krypton/updater/windows/native_package_archive.hpp"
 #include "krypton/updater/windows/offline_payload.hpp"
 #include "krypton/updater/windows/os_capability.hpp"
 #include "krypton/updater/windows/payload_runner.hpp"
@@ -87,6 +89,8 @@ int UpdaterEngine::Execute() {
         CompatibilityErrorMessage(compatibility.error()));
     return 1;
   }
+  if (options_.prepared_update)
+    return ExecutePreparedUpdate();
   if (options_.force_offline || windows::OfflinePayload::HasEmbeddedPayload() ||
       !options_.custom_package_path.empty()) {
     if (!options_.custom_package_path.empty())
@@ -220,7 +224,11 @@ int UpdaterEngine::ExecuteOffline(const std::filesystem::path &payload_path,
   const bool chromium = loaded && verifier.HasFile("chromium-install.manifest");
   const bool complete =
       chromium
-          ? verifier.HasFile("setup.exe") && verifier.HasFile("helium.7z") &&
+          ? verifier.HasFile("setup.exe") &&
+                !windows::SelectNativePackageArchive(
+                     verifier.HasFile(windows::kNativePackageArchive),
+                     verifier.HasFile(windows::kBridgePackageArchive))
+                     .empty() &&
                 verifier.HasFile("prerequisites/requirements.manifest")
           : verifier.HasFile("chrome.exe") &&
                 verifier.HasFile("krypton-launcher.exe") &&
@@ -291,40 +299,23 @@ int UpdaterEngine::ExecuteOffline(const std::filesystem::path &payload_path,
   }
 
   state_machine_.TransitionTo(UpdateState::kInstalling);
-  if (!options_.skip_prerequisites_for_testing) {
-    state_machine_.ReportProgress(
-        {0, 0, 0.0, 0.0f, "Checking Windows runtime prerequisites..."});
-    const auto prerequisites = windows::EnsureBrowserPrerequisites(
-        staging, options_.silent, nullptr, [this](std::string_view detail) {
-          state_machine_.ReportProgress({0, 0, 0.0, 0.0f, std::string(detail)});
-        });
-    if (!prerequisites) {
-      (void)windows::VersionManager::RemoveOwnedDirectory(root, staging);
-      state_machine_.ReportError(prerequisites.error());
-      return 1;
-    }
-    if (cancelled_) {
-      (void)windows::VersionManager::RemoveOwnedDirectory(root, staging);
-      state_machine_.ReportError("Installation canceled.");
-      return 1;
-    }
-  }
+  if (!CheckPrerequisites(staging, chromium ? &verifier : nullptr))
+    return 1;
   if (chromium) {
-    state_machine_.ReportProgress({0, 0, 0.0, 0.0f, "Installing Krypton..."});
+    if (!InstallNative(staging, verifier))
+      return 1;
     if (options_.verify_only_for_testing) {
       state_machine_.TransitionTo(UpdateState::kCompleted);
       return 0;
     }
-    const auto installed = windows::InstallChromiumBrowser(
-        staging, {options_.create_desktop_shortcut,
-                  options_.create_start_menu_shortcut});
-    if (!installed) {
-      state_machine_.ReportError(installed.error());
-      (void)windows::VersionManager::RemoveOwnedDirectory(root, staging);
-      return 1;
+    if (verifier.HasFile(windows::kNativePackageArchive)) {
+      const auto cache = options_.install_root.parent_path() / "Update";
+      windows::ReconcileInstalledUpdateStatus(options_.install_root);
+      windows::ClearOfflineContentUpdate(cache);
+      windows::CleanupInstallArtifacts(options_.install_root);
+      state_machine_.TransitionTo(UpdateState::kCompleted);
+      return 0;
     }
-    installed_executable_ = *installed;
-    options_.install_root = installed_executable_.parent_path();
     // Retain one full package as the authenticated base for the next delta.
     const auto package_hash = windows::Sha256File(payload_path);
     if (package_hash) {

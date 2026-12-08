@@ -6,6 +6,10 @@
 #include <string>
 #include <string_view>
 
+namespace kr::updater {
+struct ManifestEntry;
+}
+
 namespace kr::updater::windows {
 
 struct ChromiumInstallation {
@@ -25,6 +29,7 @@ struct ChromiumInstallOptions {
 // uninstall. Prerequisites and the outer archive are verified by the caller.
 [[nodiscard]] std::expected<std::filesystem::path, std::string>
 InstallChromiumBrowser(const std::filesystem::path &package,
+                       const ManifestEntry &signed_archive,
                        const ChromiumInstallOptions &options);
 
 [[nodiscard]] std::expected<void, std::string>

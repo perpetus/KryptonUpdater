@@ -2,14 +2,19 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <stop_token>
 #include <string>
 
 #include "krypton/updater/archive_extractor.hpp"
 #include "krypton/updater/manifest_verifier.hpp"
+#include "krypton/updater/prepared_update_payload.hpp"
 #include "krypton/updater/thread_pool.hpp"
 #include "krypton/updater/update_state_machine.hpp"
 #include "krypton/updater/updater_seam.hpp"
+#ifdef _WIN32
+#include "krypton/updater/windows/prerequisites.hpp"
+#endif
 
 namespace kr::updater {
 
@@ -18,6 +23,7 @@ struct EngineOptions {
   std::string repo_name = "krypton-windows";
   std::filesystem::path install_root;
   std::filesystem::path custom_package_path;
+  std::optional<PreparedUpdatePayload> prepared_update;
   bool force_offline = false;
   bool uninstall_mode = false;
   bool preview_mode = false;
@@ -61,6 +67,14 @@ private:
                      std::string_view embedded_manifest = {});
   int ExecuteOnline();
   int ExecuteUninstall();
+  int ExecutePreparedUpdate();
+#ifdef _WIN32
+  bool CheckPrerequisites(const std::filesystem::path &payload,
+                          const ManifestVerifier *inventory = nullptr,
+                          const windows::PrerequisiteFetch &fetch = {});
+  bool InstallNative(const std::filesystem::path &payload,
+                     const ManifestVerifier &inventory);
+#endif
 
   EngineOptions options_;
   ThreadPool thread_pool_;

@@ -28,6 +28,7 @@ struct SignedRelease {
   std::string package_manifest;
   std::string package_signature;
   std::string tag;
+  int schema = 1;
 };
 [[nodiscard]] std::expected<BrowserVersion, std::string>
 ParseBrowserVersion(std::string_view text);

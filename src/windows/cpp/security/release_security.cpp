@@ -1,7 +1,6 @@
 #include "krypton/updater/windows/release_security.hpp"
-#include "krypton/updater/windows/install_cleanup.hpp"
 #include "krypton/updater/windows/release_trust.hpp"
-#include "krypton/updater/windows/resource_ids.h"
+#include "krypton/updater/windows/zucchini_patch.hpp"
 // clang-format off
 #include <windows.h>
 #include <bcrypt.h>
@@ -9,8 +8,6 @@
 // clang-format on
 #include <algorithm>
 #include <array>
-#include <cstring>
-#include <format>
 #include <fstream>
 #include <memory>
 #include <vector>
@@ -78,62 +75,6 @@ MapDeltaInput(const std::filesystem::path &path) {
   if (!result.view)
     return std::unexpected("Could not read the mapped delta input.");
   return result;
-}
-std::expected<void, std::string> ApplyZucchini(
-    const std::filesystem::path &base, const std::filesystem::path &patch,
-    const std::filesystem::path &output, std::uint64_t expected_size) {
-  const auto delta = MapDeltaInput(patch);
-  if (!delta || delta->size < 24)
-    return std::unexpected("Invalid Zucchini patch header.");
-  std::array<std::uint32_t, 6> header{};
-  std::memcpy(header.data(), delta->view.get(), sizeof(header));
-  std::error_code error;
-  if (header[0] != 0x6363755a || header[4] != expected_size ||
-      header[2] != std::filesystem::file_size(base, error) || error)
-    return std::unexpected(
-        "The Zucchini patch does not match its signed input/output sizes.");
-  const auto resource =
-      FindResourceW(nullptr, MAKEINTRESOURCEW(IDR_ZUCCHINI_HELPER), RT_RCDATA);
-  const auto loaded = resource ? LoadResource(nullptr, resource) : nullptr;
-  const auto bytes = loaded ? LockResource(loaded) : nullptr;
-  const auto size = resource ? SizeofResource(nullptr, resource) : 0;
-  if (!bytes || !size)
-    return std::unexpected(
-        "The updater is missing its embedded Zucchini helper.");
-  auto workspace = TemporaryInstallDirectory::Create();
-  if (!workspace)
-    return std::unexpected(workspace.error());
-  const auto executable = workspace->path() / "KryptonPatch.exe";
-  {
-    std::ofstream file(executable, std::ios::binary | std::ios::trunc);
-    file.write(static_cast<const char *>(bytes),
-               static_cast<std::streamsize>(size));
-    file.close();
-    if (!file)
-      return std::unexpected("Could not extract the Zucchini helper.");
-  }
-  const auto hash = Sha256File(executable);
-  if (!hash || *hash != KR_ZUCCHINI_SHA256)
-    return std::unexpected(
-        "The extracted Zucchini helper failed its embedded hash check.");
-  auto command =
-      std::format(L"\"{}\" -apply \"{}\" \"{}\" \"{}\"", executable.wstring(),
-                  base.wstring(), patch.wstring(), output.wstring());
-  STARTUPINFOW startup{sizeof(STARTUPINFOW)};
-  PROCESS_INFORMATION child{};
-  if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr,
-                      FALSE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
-                      nullptr, workspace->path().c_str(), &startup, &child))
-    return std::unexpected("Could not start the Zucchini patch helper.");
-  std::unique_ptr<void, FileCloser> process(child.hProcess),
-      thread(child.hThread);
-  DWORD exit_code{};
-  if (WaitForSingleObject(process.get(), INFINITE) != WAIT_OBJECT_0 ||
-      !GetExitCodeProcess(process.get(), &exit_code) || exit_code != 0 ||
-      std::filesystem::file_size(output, error) != expected_size || error)
-    return std::unexpected(
-        "Zucchini could not reconstruct the signed package.");
-  return {};
 }
 } // namespace
 
@@ -242,8 +183,12 @@ ApplyReleaseDelta(const std::filesystem::path &base,
                   std::uint64_t expected_size, std::string_view algorithm) {
   if (!expected_size || expected_size > kMaxDeltaBytes)
     return std::unexpected("Invalid delta output size.");
-  if (algorithm == "zucchini")
-    return ApplyZucchini(base, patch, output, expected_size);
+  if (algorithm == "zucchini") {
+    const auto helper = ZucchiniPatchHelper::Create();
+    if (!helper)
+      return std::unexpected(helper.error());
+    return helper->Apply(base, patch, output, expected_size, INFINITE);
+  }
   if (algorithm != "msdelta")
     return std::unexpected(
         "The signed delta uses an unsupported patch algorithm.");
@@ -272,4 +217,5 @@ ApplyReleaseDelta(const std::filesystem::path &base,
     return std::unexpected("Could not write the reconstructed update.");
   return {};
 }
+
 } // namespace kr::updater::windows

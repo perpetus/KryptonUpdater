@@ -22,4 +22,5 @@ Sha256File(const std::filesystem::path &file);
     const std::filesystem::path &base, const std::filesystem::path &patch,
     const std::filesystem::path &output, std::uint64_t expected_size,
     std::string_view algorithm = "zucchini");
+
 } // namespace kr::updater::windows
