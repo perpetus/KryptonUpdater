@@ -20,6 +20,12 @@ def run_7z(executable, directory, *arguments):
                    check=True, stdout=subprocess.DEVNULL)
 
 
+def is_directory(item):
+    """7-Zip reports directories as Folder = + or, in newer releases, a D attribute."""
+    windows_attributes = item.get("Attributes", "").split(" ", 1)[0]
+    return item.get("Folder") == "+" or "D" in windows_attributes
+
+
 def archive_files(seven_zip, archive):
     listing = subprocess.check_output([seven_zip, "l", "-slt", "-sccUTF-8", str(archive)],
                                       encoding="utf-8")
@@ -29,7 +35,7 @@ def archive_files(seven_zip, archive):
     entries = [dict(line.split(" = ", 1) for line in block.splitlines() if " = " in line)
                for block in body.strip().split("\n\n")]
     files = [item for item in entries
-             if item.get("Folder") != "+" and "Path" in item and "Size" in item]
+             if "Path" in item and "Size" in item and not is_directory(item)]
     for item in files:
         item["Path"] = item["Path"].replace("\\", "/")
     if len({item["Path"].casefold() for item in files}) != len(files):
