@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
+#include <cstring>
 #include <format>
 #include <fstream>
 #include <memory>
@@ -105,6 +107,42 @@ std::uint64_t Now() {
           std::chrono::system_clock::now().time_since_epoch())
           .count());
 }
+DWORD ReplaceOpenFile(const fs::path &temporary, const fs::path &file) {
+  Handle handle(
+      CreateFileW(temporary.c_str(), GENERIC_WRITE | DELETE,
+                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  if (handle.get() == INVALID_HANDLE_VALUE || !FlushFileBuffers(handle.get()))
+    return GetLastError();
+
+  std::error_code error;
+  const auto destination = fs::absolute(file, error);
+  if (error)
+    return ERROR_INVALID_NAME;
+  const auto &name = destination.native();
+  const size_t name_bytes = name.size() * sizeof(wchar_t);
+  const size_t info_bytes =
+      offsetof(FILE_RENAME_INFO, FileName) + name_bytes + sizeof(wchar_t);
+  auto buffer = std::make_unique<std::byte[]>(info_bytes);
+  auto *info = reinterpret_cast<FILE_RENAME_INFO *>(buffer.get());
+  info->Flags =
+      FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+  info->FileNameLength = static_cast<DWORD>(name_bytes);
+  std::memcpy(info->FileName, name.c_str(), name_bytes + sizeof(wchar_t));
+  if (SetFileInformationByHandle(handle.get(), FileRenameInfoEx, info,
+                                 static_cast<DWORD>(info_bytes)))
+    return ERROR_SUCCESS;
+  return GetLastError();
+}
+
+bool IsBlockedTarget(const fs::path &file, DWORD error) {
+  if (error != ERROR_ACCESS_DENIED)
+    return false;
+  const DWORD attrs = GetFileAttributesW(file.c_str());
+  return attrs != INVALID_FILE_ATTRIBUTES &&
+         (attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY));
+}
+
 std::expected<void, std::string> Write(const fs::path &file,
                                        std::string_view value) {
   auto temporary = file;
@@ -112,11 +150,31 @@ std::expected<void, std::string> Write(const fs::path &file,
   std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
   stream.write(value.data(), static_cast<std::streamsize>(value.size()));
   stream.close();
-  if (!stream ||
-      !MoveFileExW(temporary.c_str(), file.c_str(),
-                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-    return std::unexpected("Could not persist verified update metadata.");
-  return {};
+  if (stream) {
+    DWORD error = ReplaceOpenFile(temporary, file);
+    if (error == ERROR_SUCCESS)
+      return {};
+    if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED ||
+        error == ERROR_INVALID_FUNCTION ||
+        error == ERROR_CALL_NOT_IMPLEMENTED ||
+        error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED) {
+      constexpr DWORD retry_delays_ms[] = {0, 25, 50, 75, 100};
+      for (const DWORD delay : retry_delays_ms) {
+        if (IsBlockedTarget(file, error))
+          break;
+        if (delay)
+          Sleep(delay);
+        if (MoveFileExW(temporary.c_str(), file.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+          return {};
+        error = GetLastError();
+        if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)
+          break;
+      }
+    }
+  }
+  DeleteFileW(temporary.c_str());
+  return std::unexpected("Could not persist verified update metadata.");
 }
 void Log(const fs::path &cache, std::string_view message) {
   const auto path = cache / "update.log";
@@ -449,6 +507,8 @@ Download(HttpDownloader &http, const std::string &url, const SignedAsset &asset,
         }
       },
       {}, asset.size);
+  if (!downloaded)
+    Log(cache, DescribeHttpFailure(downloaded.error()));
   if (!downloaded || downloaded->bytes_downloaded != asset.size ||
       downloaded->sha256_hex != asset.sha256) {
     std::error_code ignored;
@@ -504,13 +564,14 @@ RunWorker(const BackgroundUpdateOptions &options,
       return message;
     }
     const ScopedDownloadEcoQoS eco_qos(automatic_download);
-    const auto endpoint = std::format("https://github.com/{}/releases/latest/"
-                                      "download/{}",
-                                      kReleaseRepository, kContentReleaseMetadata);
-    auto bytes = std::expected<std::string, HttpError>(
+    const auto endpoint =
+        std::format("https://github.com/{}/releases/latest/"
+                    "download/{}",
+                    kReleaseRepository, kContentReleaseMetadata);
+    auto bytes = std::expected<std::string, HttpFailure>(
         std::unexpected(HttpError::kNotFound));
     bool resumed_pending = false;
-    auto proof = std::expected<std::string, HttpError>(
+    auto proof = std::expected<std::string, HttpFailure>(
         std::unexpected(HttpError::kNotFound));
     if (options.release_file.empty()) {
       bytes = http.GetString(endpoint);
@@ -527,9 +588,10 @@ RunWorker(const BackgroundUpdateOptions &options,
       proof = *signature;
     }
     if (!bytes || !proof) {
-      Log(cache, std::format("Release metadata fetch: {}; signature fetch: {}",
-                             bytes ? "OK" : HttpErrorToString(bytes.error()),
-                             proof ? "OK" : HttpErrorToString(proof.error())));
+      Log(cache,
+          std::format("Release metadata fetch: {}; signature fetch: {}",
+                      bytes ? "OK" : DescribeHttpFailure(bytes.error()),
+                      proof ? "OK" : DescribeHttpFailure(proof.error())));
       std::error_code pending_lookup;
       const bool has_pending = fs::exists(pending, pending_lookup);
       if (pending_lookup)
@@ -543,18 +605,19 @@ RunWorker(const BackgroundUpdateOptions &options,
         resumed_pending = true;
         bytes = envelope->substr(64);
         proof = envelope->substr(0, 64);
-      } else if (!bytes && !proof && bytes.error() == HttpError::kNotFound &&
-                 proof.error() == HttpError::kNotFound) {
+      } else if (!bytes && !proof &&
+                 bytes.error().kind == HttpError::kNotFound &&
+                 proof.error().kind == HttpError::kNotFound) {
         const auto repository_api =
             std::format("https://api.github.com/repos/{}", kReleaseRepository);
         const auto latest = http.GetString(repository_api + "/releases/latest");
         if (!latest)
           Log(cache, std::format("Latest stable release lookup: {}",
-                                 HttpErrorToString(latest.error())));
+                                 DescribeHttpFailure(latest.error())));
         // A missing stable release is normal for a prerelease-only repository.
         // Confirm the repository exists; missing assets in an existing stable
         // release, authorization failures, and network failures remain errors.
-        if (!latest && latest.error() == HttpError::kNotFound &&
+        if (!latest && latest.error().kind == HttpError::kNotFound &&
             http.GetString(repository_api).has_value()) {
           Status(cache, "up_to_date", 100, installed.version);
           return "No stable Krypton update is available. Testing prereleases "
@@ -804,14 +867,15 @@ RunWorker(const BackgroundUpdateOptions &options,
 std::expected<SignedRelease, std::string>
 FetchInstallRelease(std::stop_token stop) {
   HttpDownloader http;
-  const auto endpoint = std::format("https://github.com/{}/releases/latest/"
-                                    "download/{}",
-                                    kReleaseRepository, kContentReleaseMetadata);
+  const auto endpoint =
+      std::format("https://github.com/{}/releases/latest/"
+                  "download/{}",
+                  kReleaseRepository, kContentReleaseMetadata);
   const auto bytes = http.GetString(endpoint, stop);
   if (!bytes)
     return std::unexpected(
         std::format("Could not fetch the stable release: {}.",
-                    HttpErrorToString(bytes.error())));
+                    HttpErrorToString(bytes.error().kind)));
   const auto proof = http.GetString(endpoint + ".sig", stop);
   if (!proof || !VerifyReleaseSignature(*bytes, *proof))
     return std::unexpected(

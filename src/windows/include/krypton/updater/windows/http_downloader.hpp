@@ -32,6 +32,17 @@ enum class HttpError {
   kCancelled
 };
 
+struct HttpFailure {
+  HttpFailure(HttpError kind) : kind(kind) {}
+
+  HttpError kind;
+  std::uint32_t native_error = 0;
+  std::string request_host;
+  std::string redirected_host;
+};
+
+[[nodiscard]] std::string DescribeHttpFailure(const HttpFailure &failure);
+
 [[nodiscard]] constexpr std::string_view
 HttpErrorToString(HttpError err) noexcept {
   switch (err) {
@@ -64,7 +75,7 @@ public:
   ~HttpDownloader();
 
   // Downloads directly to disk with streaming SHA-256 calculation
-  [[nodiscard]] std::expected<DownloadResult, HttpError>
+  [[nodiscard]] std::expected<DownloadResult, HttpFailure>
   DownloadToFile(std::string_view url,
                  const std::filesystem::path &destination_path,
                  DownloadProgressCallback progress_cb = nullptr,
@@ -72,7 +83,7 @@ public:
                  std::uint64_t max_bytes = 2ull * 1024 * 1024 * 1024);
 
   // Fetches small text responses (e.g. GitHub Releases JSON)
-  [[nodiscard]] std::expected<std::string, HttpError>
+  [[nodiscard]] std::expected<std::string, HttpFailure>
   GetString(std::string_view url, std::stop_token stop_token = {});
 
 private:

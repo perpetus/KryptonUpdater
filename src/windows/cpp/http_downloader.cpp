@@ -4,10 +4,13 @@
 #include <windows.h>
 #include <winhttp.h>
 // clang-format on
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <format>
 #include <fstream>
 #include <memory>
+#include <utility>
 
 namespace kr::updater::windows {
 namespace {
@@ -21,8 +24,91 @@ using Internet = std::unique_ptr<void, InternetCloser>;
 struct Request {
   Internet connection;
   Internet handle;
+  std::string host;
 };
-std::expected<Request, HttpError> Open(void *session, std::string_view url) {
+
+// Only log DNS hostnames. The final label must begin with a letter to exclude
+// IPv4 literals, including shortened, octal and hexadecimal forms.
+std::string HostForLog(std::wstring_view host) {
+  if (host.ends_with(L'.'))
+    host.remove_suffix(1);
+  if (host.empty() || host.size() > 253 || host.starts_with(L'.') ||
+      host.ends_with(L'.') || host.starts_with(L'-') || host.ends_with(L'-') ||
+      host.find(L"..") != std::wstring_view::npos ||
+      host.find(L".-") != std::wstring_view::npos ||
+      host.find(L"-.") != std::wstring_view::npos)
+    return {};
+  const auto ascii_letter = [](wchar_t c) {
+    return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z');
+  };
+  const auto dot = host.find_last_of(L'.');
+  if (dot == std::wstring_view::npos || !ascii_letter(host[dot + 1]))
+    return {};
+  std::string result;
+  result.reserve(host.size());
+  for (const auto c : host) {
+    if (!ascii_letter(c) && !(c >= L'0' && c <= L'9') && c != L'.' && c != L'-')
+      return {};
+    result.push_back(
+        static_cast<char>(c >= L'A' && c <= L'Z' ? c + L'a' - L'A' : c));
+  }
+  return result;
+}
+
+std::string EffectiveHost(void *request) {
+  if (!request)
+    return {};
+  DWORD bytes = 0;
+  if (WinHttpQueryOption(request, WINHTTP_OPTION_URL, nullptr, &bytes) ||
+      GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes < sizeof(wchar_t) ||
+      bytes > 64 * 1024 || bytes % sizeof(wchar_t) != 0)
+    return {};
+  std::wstring url(bytes / sizeof(wchar_t), L'\0');
+  if (!WinHttpQueryOption(request, WINHTTP_OPTION_URL, url.data(), &bytes))
+    return {};
+  url.resize(
+      std::min(url.size(), static_cast<size_t>(bytes) / sizeof(wchar_t)));
+  const auto end = url.find_first_of(L"?#\0", 0, 3);
+  if (end != std::wstring::npos)
+    url.resize(end);
+  URL_COMPONENTS parts{};
+  parts.dwStructSize = sizeof(parts);
+  parts.dwHostNameLength = static_cast<DWORD>(-1);
+  if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0,
+                       &parts) ||
+      !parts.dwHostNameLength)
+    return {};
+  return HostForLog({parts.lpszHostName, parts.dwHostNameLength});
+}
+
+HttpFailure RequestFailure(const Request &request, DWORD error) {
+  HttpFailure failure{HttpError::kRequestFailed};
+  failure.native_error = error;
+  failure.request_host = request.host;
+  auto effective = EffectiveHost(request.handle.get());
+  if (effective != request.host)
+    failure.redirected_host = std::move(effective);
+  return failure;
+}
+
+std::string_view WinHttpErrorName(DWORD error) {
+  switch (error) {
+  case ERROR_WINHTTP_TIMEOUT:
+    return "ERROR_WINHTTP_TIMEOUT";
+  case ERROR_WINHTTP_NAME_NOT_RESOLVED:
+    return "ERROR_WINHTTP_NAME_NOT_RESOLVED";
+  case ERROR_WINHTTP_CANNOT_CONNECT:
+    return "ERROR_WINHTTP_CANNOT_CONNECT";
+  case ERROR_WINHTTP_CONNECTION_ERROR:
+    return "ERROR_WINHTTP_CONNECTION_ERROR";
+  case ERROR_WINHTTP_SECURE_FAILURE:
+    return "ERROR_WINHTTP_SECURE_FAILURE";
+  default:
+    return "unmapped WinHTTP error";
+  }
+}
+
+std::expected<Request, HttpFailure> Open(void *session, std::string_view url) {
   if (!session || url.empty() || url.size() > 2048)
     return std::unexpected(HttpError::kInvalidUrl);
   const auto length =
@@ -49,6 +135,7 @@ std::expected<Request, HttpError> Open(void *session, std::string_view url) {
   if (parts.dwExtraInfoLength)
     path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
   Request request;
+  request.host = HostForLog(host);
   request.connection.reset(
       WinHttpConnect(session, host.c_str(), parts.nPort, 0));
   if (!request.connection)
@@ -57,29 +144,30 @@ std::expected<Request, HttpError> Open(void *session, std::string_view url) {
       request.connection.get(), L"GET", path.c_str(), nullptr,
       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
   if (!request.handle)
-    return std::unexpected(HttpError::kRequestFailed);
+    return std::unexpected(RequestFailure(request, GetLastError()));
   DWORD autologon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
   DWORD disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
   if (!WinHttpSetOption(request.handle.get(), WINHTTP_OPTION_AUTOLOGON_POLICY,
                         &autologon, sizeof(autologon)) ||
       !WinHttpSetOption(request.handle.get(), WINHTTP_OPTION_DISABLE_FEATURE,
                         &disabled, sizeof(disabled)))
-    return std::unexpected(HttpError::kRequestFailed);
+    return std::unexpected(RequestFailure(request, GetLastError()));
   const auto headers = host == L"api.github.com"
                            ? L"Accept: application/vnd.github+json\r\n"
                              L"X-GitHub-Api-Version: 2022-11-28\r\n"
                            : L"Accept: application/octet-stream\r\n";
   if (!WinHttpSendRequest(request.handle.get(), headers, static_cast<DWORD>(-1),
-                          WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-      !WinHttpReceiveResponse(request.handle.get(), nullptr))
-    return std::unexpected(HttpError::kRequestFailed);
+                          WINHTTP_NO_REQUEST_DATA, 0, 0, 0))
+    return std::unexpected(RequestFailure(request, GetLastError()));
+  if (!WinHttpReceiveResponse(request.handle.get(), nullptr))
+    return std::unexpected(RequestFailure(request, GetLastError()));
   DWORD status{}, size = sizeof(status);
   if (!WinHttpQueryHeaders(request.handle.get(),
                            WINHTTP_QUERY_STATUS_CODE |
                                WINHTTP_QUERY_FLAG_NUMBER,
                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size,
                            WINHTTP_NO_HEADER_INDEX))
-    return std::unexpected(HttpError::kRequestFailed);
+    return std::unexpected(RequestFailure(request, GetLastError()));
   if (status == 404)
     return std::unexpected(HttpError::kNotFound);
   if (status != 200)
@@ -87,6 +175,19 @@ std::expected<Request, HttpError> Open(void *session, std::string_view url) {
   return request;
 }
 } // namespace
+
+std::string DescribeHttpFailure(const HttpFailure &failure) {
+  std::string result(HttpErrorToString(failure.kind));
+  if (failure.native_error) {
+    result += std::format(" (WinHTTP {} {})", failure.native_error,
+                          WinHttpErrorName(failure.native_error));
+    if (!failure.request_host.empty())
+      result += std::format(", host {}", failure.request_host);
+    if (!failure.redirected_host.empty())
+      result += std::format(", redirected host {}", failure.redirected_host);
+  }
+  return result;
+}
 HttpDownloader::HttpDownloader() {
   session_handle_ =
       WinHttpOpen(L"KryptonUpdater/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -108,7 +209,7 @@ HttpDownloader::~HttpDownloader() {
   if (session_handle_)
     WinHttpCloseHandle(session_handle_);
 }
-std::expected<std::string, HttpError>
+std::expected<std::string, HttpFailure>
 HttpDownloader::GetString(std::string_view url, std::stop_token stop) {
   auto request = Open(session_handle_, url);
   if (!request)
@@ -121,7 +222,7 @@ HttpDownloader::GetString(std::string_view url, std::stop_token stop) {
     DWORD count{};
     if (!WinHttpReadData(request->handle.get(), buffer.data(),
                          static_cast<DWORD>(buffer.size()), &count))
-      return std::unexpected(HttpError::kRequestFailed);
+      return std::unexpected(RequestFailure(*request, GetLastError()));
     if (!count)
       break;
     if (result.size() + count > 16 * 1024 * 1024)
@@ -130,7 +231,7 @@ HttpDownloader::GetString(std::string_view url, std::stop_token stop) {
   }
   return result;
 }
-std::expected<DownloadResult, HttpError>
+std::expected<DownloadResult, HttpFailure>
 HttpDownloader::DownloadToFile(std::string_view url,
                                const std::filesystem::path &destination,
                                DownloadProgressCallback progress,
@@ -150,7 +251,7 @@ HttpDownloader::DownloadToFile(std::string_view url,
     DWORD count{};
     if (!WinHttpReadData(request->handle.get(), buffer.data(),
                          static_cast<DWORD>(buffer.size()), &count))
-      return std::unexpected(HttpError::kRequestFailed);
+      return std::unexpected(RequestFailure(*request, GetLastError()));
     if (!count)
       break;
     if (count > max_bytes - received)
