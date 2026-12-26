@@ -134,6 +134,7 @@ add_library(kr_updater_common STATIC
   src/windows/cpp/http_downloader.cpp
   src/windows/cpp/payload_runner.cpp
   src/windows/cpp/prerequisites.cpp
+  src/windows/cpp/browser_files.cpp
   src/windows/cpp/chromium_install.cpp
   src/windows/cpp/legacy_uninstall.cpp
   src/windows/cpp/offline_payload.cpp

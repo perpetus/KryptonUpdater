@@ -20,7 +20,17 @@ MAX_GENERATION_INPUT = (2**31 - 2 * 1024**2) // 4
 CHUNK = 1024**2
 ROOT_CRT = {"msvcp140.dll", "msvcp140_1.dll", "msvcp140_atomic_wait.dll",
             "vcruntime140.dll", "vcruntime140_1.dll"}
-ROOT_FILES = {"chrome.exe", "chrome_proxy.exe", "chrome.VisualElementsManifest.xml"}
+ROOT_FILES = {"krypton.exe", "krypton.VisualElementsManifest.xml", "chrome.exe",
+              "chrome_proxy.exe", "chrome.VisualElementsManifest.xml"}
+# Files that changed name, as the current logical path and the earlier one. The
+# signed recipe names the installed file to patch, so an installation from
+# before the change still gets a small patch instead of the whole file.
+EARLIER_NAMES = {
+    ("root", "krypton.exe"): ("root", "chrome.exe"),
+    ("root", "krypton.VisualElementsManifest.xml"): ("root", "chrome.VisualElementsManifest.xml"),
+    ("version", "krypton.dll"): ("version", "chrome.dll"),
+    ("version", "ui_legacy.dll"): ("version", "krypton_ui.dll"),
+}
 PREREQUISITES = {"prerequisites/WindowsAppRuntimeInstall-x64.exe",
                  "prerequisites/vc_redist.x64.exe"}
 
@@ -99,6 +109,12 @@ def logical(path, version):
         raise ValueError("Native file has no archive root")
     return (("version", *parts[2:]) if len(parts) > 2 and parts[1] == version
             else ("root", *parts[1:]))
+
+
+def base_member(members, path, version):
+    """The base file to patch for a target path, or no file at all."""
+    key = logical(path, version)
+    return members.get(key) or members.get(EARLIER_NAMES.get(key)) or (None, None)
 
 
 def installed_member(path, version):
@@ -198,7 +214,7 @@ def create_content_delta(base, target, destination, zucchini, *, seven_zip="7z",
                     base_members[key] = source, file
                     installed_paths[source] = installed
         jobs = [(path, target_inner / path,
-                 *base_members.get(logical(path, target["browser_version"]), (None, None)))
+                 *base_member(base_members, path, target["browser_version"]))
                 for path in ordering]
         for path, file in target_outer.items():
             if path in PREREQUISITES:

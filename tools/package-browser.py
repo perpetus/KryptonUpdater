@@ -108,9 +108,9 @@ def stage(args):
     hosted_key = read_signing_key(args.signing_key_stdin)
     browser = args.browser_dir.resolve(strict=True)
     work = args.work_dir.resolve(strict=True)
-    browser_version = file_version(browser / "chrome.exe")
-    engine_version = file_version(browser / "chrome.exe", product=True)
-    for name in ("chrome.dll", "setup.exe"):
+    browser_version = file_version(browser / "krypton.exe")
+    engine_version = file_version(browser / "krypton.exe", product=True)
+    for name in ("krypton.dll", "setup.exe"):
         path = browser / name
         if file_version(path) != browser_version:
             raise ValueError(f"{name} must carry browser file version {browser_version}")
@@ -159,7 +159,9 @@ def stage(args):
                           / "chrome/browser/extensions/default_extensions/external_extensions.json")
     if not extensions.is_file() and default_extensions.is_file():
         copy(default_extensions, extensions)
-    for name in ("krypton_ui.dll", "Microsoft.WindowsAppRuntime.Bootstrap.dll"):
+    # The browser loads one of the two interfaces and offers the other in
+    # Settings, so both always ship.
+    for name in ("ui.dll", "ui_legacy.dll", "Microsoft.WindowsAppRuntime.Bootstrap.dll"):
         copy(browser / name, version / name)
     verify_fonts(browser)
     for name in FONT_FILES:
@@ -208,7 +210,7 @@ def stage(args):
                 copy(item, version / name)
                 queue.append(version / name)
 
-    for item in (chrome / "chrome.exe", version / "chrome.dll",
+    for item in (chrome / "krypton.exe", version / "krypton.dll",
                  version / "chrome_elf.dll", version / f"{browser_version}.manifest",
                  version / "resources.pak", version / "icudtl.dat"):
         if not item.is_file():
@@ -221,6 +223,22 @@ def stage(args):
     for notice in (Path(__file__).resolve().parents[1] / "licenses").glob("*"):
         if notice.is_file():
             copy(notice, version / "Installer/Licenses" / notice.name)
+    rs = args.krypton_rs_dir.resolve(strict=True)
+    rs_licenses = version / "Installer/Licenses/KryptonRS"
+    exact_notices = (
+        "LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/rust-crates.txt",
+        "design/symbols.NOTICE", "assets/icons/browsers/NOTICE.md",
+        "third_party/gpui/LICENSE",
+    )
+    for relative in exact_notices:
+        copy(rs / relative, rs_licenses / relative)
+    for pattern in ("licenses/*", "assets/icons/packs/*/LICENSE",
+                    "assets/icons/onboarding/licenses/*", "assets/fonts/*/OFL.txt"):
+        notices = sorted(path for path in rs.glob(pattern) if path.is_file())
+        if not notices:
+            raise ValueError(f"Missing KryptonRS notices: {pattern}")
+        for notice in notices:
+            copy(notice, rs_licenses / notice.relative_to(rs))
     for helper in (args.updater, args.uninstaller):
         signature("sign", helper, args.key_path, hosted_key)
         copy(Path(str(helper) + ".sig"), version / "Installer" / (helper.name + ".sig"))
@@ -270,7 +288,8 @@ def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
     staging = commands.add_parser("stage")
-    for name in ("browser-dir", "work-dir", "uninstaller", "updater", "prerequisites-dir"):
+    for name in ("browser-dir", "work-dir", "uninstaller", "updater", "prerequisites-dir",
+                 "krypton-rs-dir"):
         staging.add_argument("--" + name, type=Path, required=True)
     staging.add_argument("--seven-zip", default="7z")
     staging.add_argument("--bridge", action="store_true",

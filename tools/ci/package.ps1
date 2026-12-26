@@ -2,6 +2,7 @@
 param(
   [Parameter(Mandatory)][string]$PayloadRoot,
   [Parameter(Mandatory)][string]$UiSource,
+  [Parameter(Mandatory)][string]$RsSource,
   [Parameter(Mandatory)][string]$BrowserSource,
   [Parameter(Mandatory)][string]$ReleaseSource
 )
@@ -18,10 +19,11 @@ $runtime = Join-Path $payload 'ui-runtime'
 $output = Join-Path $payload 'dist'
 $record = Get-Content -LiteralPath (Join-Path $payload 'browser/browser-build.json') -Raw | ConvertFrom-Json
 $uiInfo = Get-Content -LiteralPath (Join-Path $runtime 'build-info.json') -Raw | ConvertFrom-Json
+$base = Get-Content -LiteralPath (Join-Path $payload 'published-base/verified.json') -Raw | ConvertFrom-Json
 if ((Get-FileHash -LiteralPath (Join-Path $UiSource 'cmake/WindowsAppSDK.cmake') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $uiInfo.sdk_configuration_sha256) {
   throw 'UI SDK configuration differs from the source that built this runtime.'
 }
-$version = (Get-Item -LiteralPath (Join-Path $browser 'chrome.exe')).VersionInfo.FileVersion
+$version = (Get-Item -LiteralPath (Join-Path $browser 'krypton.exe')).VersionInfo.FileVersion
 if ($version -ne $record.product_version -or $version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
   throw 'Browser executable version differs from its build record.'
 }
@@ -86,10 +88,11 @@ try {
     'KryptonSetup', 'KryptonWebSetup', 'KryptonUpdater', 'KryptonUninstaller')
   $prerequisites = Join-Path $work 'prerequisites'
   Invoke-Checked pwsh @('-NoProfile', 'tools/prepare-prerequisites.ps1', '-BrowserDir', $browser,
-    '-OutputDir', $prerequisites, '-KryptonUiDir', $UiSource, '-UiBinary', "$runtime/krypton_ui.dll")
+    '-OutputDir', $prerequisites, '-KryptonUiDir', $UiSource, '-UiBinary', "$runtime/ui_legacy.dll")
   Invoke-Signing python @('tools/package-browser.py', 'stage', '--browser-dir', $browser,
     '--work-dir', $work, '--uninstaller', "$online/bin/Release/KryptonUninstaller.exe",
-    '--updater', "$online/bin/Release/KryptonUpdater.exe", '--prerequisites-dir', $prerequisites) '--signing-key-stdin' '--key-path'
+    '--updater', "$online/bin/Release/KryptonUpdater.exe", '--prerequisites-dir', $prerequisites,
+    '--krypton-rs-dir', $RsSource, '--stored-delta-target') '--signing-key-stdin' '--key-path'
   $packageJson = Join-Path $work 'package.json'
   $package = Get-Content -LiteralPath $packageJson -Raw | ConvertFrom-Json
   if ($package.browser_version -ne $version) { throw 'Packaged browser version mismatch.' }
@@ -113,12 +116,15 @@ try {
     Copy-Item -LiteralPath "$online/bin/Release/$helper" -Destination (Join-Path $output $helper)
     Copy-Item -LiteralPath "$online/bin/Release/$helper.sig" -Destination (Join-Path $output "$helper.sig")
   }
-  Invoke-Signing python @('tools/prepare-release.py', '--package-json', $packageJson,
-    '--output-dir', "$output/github", '--zucchini', "$browser/KryptonPatch.exe") '--signing-key-stdin' '--key-path'
+  Invoke-Signing python @('tools/prepare-content-release.py', '--package-json', $packageJson,
+    '--output-dir', "$output/github", '--zucchini', $base.patcher,
+    '--delta-generator', "$browser/KryptonDeltaGenerator.exe",
+    '--base-package-json', $base.package, '--previous-bridge-metadata', $base.bridge,
+    '--sequence', [string]$base.sequence) '--signing-key-stdin' '--key-path'
+  Invoke-Signing python @("$ReleaseSource/tools/stage-release.py", '--updater-root', $root,
+    '--browser-root', $BrowserSource, '--ui-root', $UiSource, '--rs-root', $RsSource, '--ui-dir', $runtime,
+    '--dist-dir', $output, '--release-type', 'stable') '--signing-key-stdin' '--key-path'
   $hostedKey = $null
-  Invoke-Checked python @("$ReleaseSource/tools/stage-release.py", '--updater-root', $root,
-    '--browser-root', $BrowserSource, '--ui-root', $UiSource, '--ui-binary', "$runtime/krypton_ui.dll",
-    '--dist-dir', $output, '--release-type', 'stable')
   [ordered]@{ version = $version; browser_commit = $record.commit; ui_commit = $record.ui_commit;
     source_run_id = $record.run_id; updater_commit = (& git rev-parse HEAD) } |
     ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'build-info.json') -Encoding utf8NoBOM

@@ -19,9 +19,10 @@ $release = [Convert]::ToUInt32($Matches[1].Substring(2), 16)
 if ($release -ne $pins.windows_app_runtime.release) {
   throw 'The bundled Windows App Runtime does not match KryptonUI. Update tools/prerequisites.json.'
 }
-$module = Join-Path $browser 'krypton_ui.dll'
+# The WinUI interface is the one that decides the Windows App Runtime release.
+$module = Join-Path $browser 'ui_legacy.dll'
 $builtModule = if ($UiBinary) { (Resolve-Path -LiteralPath $UiBinary).Path }
-  else { Join-Path $ui 'out/build/windows/bin/Release/krypton_ui.dll' }
+  else { Join-Path $ui 'out/build/release-max/bin/Release/ui_legacy.dll' }
 if ((Get-FileHash -LiteralPath $module -Algorithm SHA256).Hash -ne
     (Get-FileHash -LiteralPath $builtModule -Algorithm SHA256).Hash) {
   throw 'The browser UI module differs from the Release build used to determine prerequisites.'

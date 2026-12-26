@@ -277,7 +277,11 @@ EnsureBrowserPrerequisites(const std::filesystem::path &payload_directory,
   const auto metadata = payload / "prerequisites/requirements.manifest";
   if (!std::filesystem::is_regular_file(metadata, error)) {
     // Retain support for the engine's minimal, non-WinUI archive fixtures.
-    if (!std::filesystem::exists(payload / "krypton_ui.dll", error))
+    const auto has_interface = [&](const char *module) {
+      return std::filesystem::exists(payload / module, error);
+    };
+    if (!has_interface("ui.dll") && !has_interface("ui_legacy.dll") &&
+        !has_interface("krypton_ui.dll"))
       return {};
     return std::unexpected(
         "The package is missing its Windows prerequisite requirements.");

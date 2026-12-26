@@ -2,6 +2,7 @@
 #include "krypton/updater/manifest_verifier.hpp"
 
 #include "krypton/updater/release_manifest.hpp"
+#include "krypton/updater/windows/browser_files.hpp"
 #include "krypton/updater/windows/install_cleanup.hpp"
 
 #include "krypton/updater/windows/legacy_uninstall.hpp"
@@ -162,7 +163,7 @@ bool IsLegacyVersionMigration(const std::filesystem::path &package,
   if (!target_engine)
     return false;
 
-  const auto executable = installed->application / "chrome.exe";
+  const auto executable = BrowserProgram(installed->application);
   DWORD ignored{};
   const auto bytes = GetFileVersionInfoSizeW(executable.c_str(), &ignored);
   if (!bytes || bytes > 1024 * 1024)
@@ -224,7 +225,7 @@ std::optional<ChromiumInstallation> FindChromiumInstallation() {
   std::error_code error;
   if (!application.is_absolute() || application.filename() != L"Application" ||
       !IsChromiumVersion(version) ||
-      !std::filesystem::is_regular_file(application / "chrome.exe", error))
+      !std::filesystem::is_regular_file(BrowserProgram(application), error))
     return std::nullopt;
   return ChromiumInstallation{application, version};
 }
@@ -302,8 +303,8 @@ InstallChromiumBrowser(const std::filesystem::path &package,
       return std::unexpected("A newer version of Krypton is already installed. "
                              "The same version can be reinstalled for repair.");
     case 31:
-      return std::unexpected("Close all Krypton windows, then run setup again "
-                             "to repair this version.");
+      return std::unexpected(
+          "Close all Krypton windows, then run setup again.");
     case 12:
     case 13:
     case 57:
@@ -333,7 +334,7 @@ InstallChromiumBrowser(const std::filesystem::path &package,
     return std::unexpected(
         "Could not update Krypton's Installed apps registration.");
   RetryOldVersionCleanup(*installed);
-  return installed->application / "chrome.exe";
+  return BrowserProgram(installed->application);
 }
 
 std::expected<void, std::string>

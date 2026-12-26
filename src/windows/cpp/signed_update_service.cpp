@@ -5,6 +5,7 @@
 #include "krypton/updater/windows/content_update.hpp"
 #include "krypton/updater/release_manifest.hpp"
 #include "krypton/updater/updater_engine.hpp"
+#include "krypton/updater/windows/browser_files.hpp"
 #include "krypton/updater/windows/chromium_install.hpp"
 #include "krypton/updater/windows/http_downloader.hpp"
 #include "krypton/updater/windows/install_cleanup.hpp"
@@ -204,7 +205,7 @@ void FinishRequestedRelaunch(const fs::path &cache,
   if (!g_relaunch_event ||
       WaitForSingleObject(g_relaunch_event.get(), 0) != WAIT_OBJECT_0)
     return;
-  const auto executable = application / "chrome.exe";
+  const auto executable = BrowserProgram(application);
   auto command =
       std::format(L"\"{}\" --restore-last-session", executable.wstring());
   STARTUPINFOW startup{sizeof(STARTUPINFOW)};
@@ -309,8 +310,7 @@ BrowserProcesses(const fs::path &application) {
   if (!prefix.ends_with(L'\\'))
     prefix += L'\\';
   do {
-    if (_wcsicmp(entry.szExeFile, L"chrome.exe") != 0 &&
-        _wcsicmp(entry.szExeFile, L"chrome_crashpad_handler.exe") != 0)
+    if (!IsBrowserProcessName(entry.szExeFile))
       continue;
     Handle process(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
                                FALSE, entry.th32ProcessID));
@@ -358,9 +358,11 @@ struct LockedExecutable {
 std::optional<LockedExecutable>
 FindLockedExecutable(const ChromiumInstallation &installation) {
   std::vector<Handle> files;
+  // The program's other names are links to the same file, so opening one of
+  // them as well would collide with the handle held here.
   for (const auto &file :
-       {installation.application / "chrome.exe",
-        installation.application / installation.version / "chrome.dll"}) {
+       {BrowserProgram(installation.application),
+        BrowserLibrary(installation.application / installation.version)}) {
     const auto opened =
         CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
                     FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -763,7 +765,7 @@ RunWorker(const BackgroundUpdateOptions &options,
     const auto staged_version = ParseBrowserVersion(release->version);
     if (latest_version && staged_version &&
         *staged_version <= *latest_version &&
-        !fs::exists(latest_install->application / "new_chrome.exe", error) &&
+        !HasWaitingProgram(latest_install->application, error) &&
         !error) {
       if (fs::remove(pending, error) && !error)
         ClearObsoleteContentUpdate(cache, *release);
@@ -966,7 +968,7 @@ void ReconcileInstalledUpdateStatus(const fs::path &application) noexcept {
     if (!installed || installed->application != application)
       return;
     std::error_code error;
-    if (fs::exists(application / "new_chrome.exe", error) || error)
+    if (HasWaitingProgram(application, error) || error)
       return;
     const auto pending = cache / "pending.signed";
     const bool has_pending = fs::exists(pending, error);

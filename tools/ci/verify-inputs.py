@@ -25,6 +25,7 @@ def main():
     parser.add_argument('--directory', type=Path, required=True)
     parser.add_argument('--run-id', required=True)
     parser.add_argument('--commit')
+    parser.add_argument('--rs-commit', required=True)
     args = parser.parse_args()
     browser = args.directory / 'browser'
     runtime = args.directory / 'ui-runtime'
@@ -36,6 +37,8 @@ def main():
             or record['run_id'] != args.run_id
             or (args.commit and record['commit'] != args.commit)
             or ui['repository'] != 'perpetus/KryptonUI' or record['ui_commit'] != ui['commit']
+            or record['rs_commit'] != ui['rs_commit'] or record['rs_commit'] != args.rs_commit
+            or not re.fullmatch(r'[0-9a-f]{40}', record['rs_commit'])
             or not re.fullmatch(r'[0-9a-f]{40}', record['commit'])
             or not re.fullmatch(r'[0-9a-f]{40}', record['ui_commit'])):
         raise ValueError('Unexpected build provenance')
@@ -51,15 +54,16 @@ def main():
               if path.is_file() and path.name != 'browser-build.json'}
     if actual != set(record['files']):
         raise ValueError('Browser artifact contains unrecorded or missing files')
-    required = ('out/Default/chrome.exe', 'out/Default/chrome.dll',
+    required = ('out/Default/krypton.exe', 'out/Default/krypton.dll',
                 'out/Default/setup.exe', 'out/Default/KryptonPatch.exe',
+                'out/Default/KryptonDeltaGenerator.exe',
                 'chrome/installer/mini_installer/chrome.release', 'LICENSE')
     if not all(name in record['files'] for name in required):
         raise ValueError('Browser artifact lacks required packaging inputs')
     if digest(runtime / 'abi.h') != manifest['abi_sha256']:
         raise ValueError('UI artifact C ABI hash mismatch')
-    expected_files = {'krypton_ui.dll', 'Microsoft.WindowsAppRuntime.Bootstrap.dll',
-                      *FONT_FILES}
+    expected_files = {'ui.dll', 'ui_legacy.dll',
+                      'Microsoft.WindowsAppRuntime.Bootstrap.dll', *FONT_FILES}
     if set(manifest['files']) != expected_files:
         raise ValueError('Incomplete UI runtime manifest')
     verify_fonts(runtime)

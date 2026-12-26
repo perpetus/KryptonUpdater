@@ -3,6 +3,7 @@ param(
   [Parameter(Mandatory)][string]$BrowserDir,
   [string]$OutputDir = (Join-Path $PSScriptRoot '../out/dist'),
   [string]$KryptonUiDir = (Join-Path $PSScriptRoot '../../KryptonUI'),
+  [string]$KryptonRsDir = (Join-Path $PSScriptRoot '../../KryptonRS'),
   [string]$KeyPath,
   [string[]]$BasePackageJson = @(),
   [switch]$RunTests
@@ -11,7 +12,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $browser = (Resolve-Path -LiteralPath $BrowserDir).Path
-$browserVersion = (Get-Item -LiteralPath (Join-Path $browser 'chrome.exe')).VersionInfo.FileVersion
+$browserVersion = (Get-Item -LiteralPath (Join-Path $browser 'krypton.exe')).VersionInfo.FileVersion
 if ($browserVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw 'The browser file version is invalid.' }
 $work = Join-Path $root ('out/packages/offline-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work -Force | Out-Null
@@ -37,7 +38,7 @@ try {
   $stageArgs = @('tools/package-browser.py', 'stage', '--browser-dir', $browser,
     '--work-dir', $work, '--uninstaller', 'out/build/windows/bin/Release/KryptonUninstaller.exe',
     '--updater', 'out/build/windows/bin/Release/KryptonUpdater.exe',
-    '--prerequisites-dir', $prerequisites)
+    '--prerequisites-dir', $prerequisites, '--krypton-rs-dir', $KryptonRsDir)
   if ($KeyPath) { $stageArgs += @('--key-path', $KeyPath) }
   Invoke-Checked 'python' $stageArgs
   $package = Get-Content -LiteralPath (Join-Path $work 'package.json') -Raw | ConvertFrom-Json
