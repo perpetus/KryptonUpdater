@@ -128,12 +128,15 @@ add_library(kr_updater_common STATIC
   src/common/cpp/content_release.cpp
   src/common/cpp/release_manifest.cpp
   src/windows/cpp/canonical_payload.cpp
+  src/windows/cpp/channel_head.cpp
   src/windows/cpp/content_delta.cpp
   src/windows/cpp/content_prerequisites.cpp
   src/windows/cpp/content_update.cpp
   src/windows/cpp/security/release_security.cpp
   src/windows/cpp/security/zucchini_patch.cpp
   src/windows/cpp/signed_update_service.cpp
+  src/windows/cpp/update_floor.cpp
+  src/windows/cpp/update_origin.cpp
   src/windows/cpp/updater_content_install.cpp
   src/common/cpp/compatibility.cpp
   src/common/cpp/semver.cpp
@@ -168,6 +171,7 @@ target_link_libraries(kr_updater_common PUBLIC
   Rstrtmgr.lib
   bcrypt.lib
   winhttp.lib
+  ws2_32.lib
   wintrust.lib
   crypt32.lib
   shell32.lib

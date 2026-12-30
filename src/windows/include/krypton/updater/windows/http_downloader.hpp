@@ -1,9 +1,11 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -19,6 +21,13 @@ struct DownloadProgress {
 struct DownloadResult {
   std::uint64_t bytes_downloaded = 0;
   std::string sha256_hex;
+};
+
+struct HttpResponse {
+  std::uint32_t status{};
+  std::string body;
+  std::string etag;
+  std::string retry_after;
 };
 
 enum class HttpError {
@@ -75,12 +84,16 @@ public:
   ~HttpDownloader();
 
   // Downloads directly to disk with streaming SHA-256 calculation
-  [[nodiscard]] std::expected<DownloadResult, HttpFailure>
-  DownloadToFile(std::string_view url,
-                 const std::filesystem::path &destination_path,
-                 DownloadProgressCallback progress_cb = nullptr,
-                 std::stop_token stop_token = {},
-                 std::uint64_t max_bytes = 2ull * 1024 * 1024 * 1024);
+  [[nodiscard]] std::expected<DownloadResult, HttpFailure> DownloadToFile(
+      std::string_view url, const std::filesystem::path &destination_path,
+      DownloadProgressCallback progress_cb = nullptr,
+      std::stop_token stop_token = {},
+      std::uint64_t max_bytes = 2ull * 1024 * 1024 * 1024, bool resume = false);
+
+  [[nodiscard]] std::expected<HttpResponse, HttpFailure> GetResponse(
+      std::string_view url, std::size_t limit, std::stop_token stop = {},
+      std::string_view etag = {}, bool no_cache = false,
+      std::optional<std::chrono::steady_clock::time_point> deadline = {});
 
   // Fetches small text responses (e.g. GitHub Releases JSON)
   [[nodiscard]] std::expected<std::string, HttpFailure>

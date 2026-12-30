@@ -10,6 +10,7 @@ import time
 from content_delta import create_content_delta, digest
 from release_signing import add_key_arguments, read_signing_key, signature
 from release_targets import TARGETS, add_processor_argument
+from update_addresses import add_addresses
 
 
 REPOSITORY = "perpetus/krypton-windows"
@@ -126,6 +127,8 @@ def main():
     parser.add_argument("--delta-generator", type=Path)
     parser.add_argument("--sequence", type=int, required=True)
     parser.add_argument("--without-delta", action="store_true")
+    parser.add_argument("--download-addresses", type=Path,
+                        help="JSON map from this processor's asset names to HTTPS URL arrays")
     parser.add_argument("--validation-dir", type=Path,
                         help="Private output for the first release's unpublished v2 delta")
     bridge = parser.add_mutually_exclusive_group()
@@ -168,6 +171,7 @@ def main():
         deltas = prepare_deltas(bases, package, args.output_dir, args.zucchini, target.processor)
         files.extend(item["name"] for item in deltas)
     content = metadata(2, version, asset(full), deltas, manifest, args.sequence, now)
+    add_addresses(content, args.download_addresses)
     # Releases that don't name their processor are for x64, like all from before ARM.
     if target.processor != "x64":
         content["processor"] = target.processor
@@ -187,8 +191,10 @@ def main():
         args.validation_dir.mkdir(parents=True, exist_ok=False)
         validation_deltas = prepare_deltas(bases, package, args.validation_dir, args.zucchini,
                                            target.processor)
-        validation = {**content, "sequence": args.sequence - 1, "deltas": validation_deltas,
+        validation = {**content, "full": dict(content["full"]),
+                      "sequence": args.sequence - 1, "deltas": validation_deltas,
                       "stored_payload": signed_stored_payload(package)}
+        add_addresses(validation)
         shutil.copyfile(full, args.validation_dir / full.name)
         write_metadata(args.validation_dir, target.metadata, validation, args, hosted_key)
         (args.validation_dir / "validation-only.json").write_text(json.dumps({

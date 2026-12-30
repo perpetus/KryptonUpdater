@@ -12,13 +12,17 @@ struct BackgroundUpdateOptions {
   bool worker{};
   bool browser_start{};
   bool require_delta{};
+  bool queued_head{};
   std::filesystem::path release_file;
 };
 [[nodiscard]] std::expected<std::string, std::string>
 RunSignedUpdate(const BackgroundUpdateOptions &options);
 
+[[nodiscard]] unsigned long AcceptBrowserHead(const std::filesystem::path &file,
+                                              BackgroundUpdateOptions options);
+
 [[nodiscard]] std::expected<SignedRelease, std::string>
-FetchInstallRelease(std::stop_token stop = {});
+FetchInstallRelease(std::stop_token stop = {}, bool discovery_only = false);
 [[nodiscard]] std::expected<void, std::string>
 WriteInstallManifest(const std::filesystem::path &archive,
                      const SignedRelease &release);

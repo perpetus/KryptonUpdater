@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -36,6 +37,16 @@ struct Key {
   }
 };
 constexpr std::uint64_t kMaxDeltaBytes = 2ull * 1024 * 1024 * 1024;
+std::string DigestText(const std::array<unsigned char, 32> &digest) {
+  constexpr char digits[] = "0123456789abcdef";
+  std::string result;
+  result.reserve(64);
+  for (const auto byte : digest) {
+    result.push_back(digits[byte >> 4]);
+    result.push_back(digits[byte & 15]);
+  }
+  return result;
+}
 struct FileCloser {
   void operator()(void *value) const {
     if (value && value != INVALID_HANDLE_VALUE)
@@ -86,7 +97,8 @@ ReadBoundedFile(const std::filesystem::path &file, std::uint64_t limit) {
     return std::unexpected("File is missing or exceeds its size limit.");
   std::string result(static_cast<std::size_t>(size), '\0');
   std::ifstream input(file, std::ios::binary);
-  if (!input.read(result.data(), static_cast<std::streamsize>(result.size())))
+  if (!input.read(result.data(), static_cast<std::streamsize>(result.size())) ||
+      input.peek() != std::char_traits<char>::eof())
     return std::unexpected("Could not read the complete file.");
   return result;
 }
@@ -114,14 +126,18 @@ Sha256File(const std::filesystem::path &file) {
       BCryptFinishHash(hash.handle, digest.data(),
                        static_cast<ULONG>(digest.size()), 0) < 0)
     return std::unexpected("Could not hash the complete file.");
-  constexpr char digits[] = "0123456789abcdef";
-  std::string result;
-  result.reserve(64);
-  for (const auto byte : digest) {
-    result.push_back(digits[byte >> 4]);
-    result.push_back(digits[byte & 15]);
-  }
-  return result;
+  return DigestText(digest);
+}
+
+std::expected<std::string, std::string> Sha256Bytes(std::string_view bytes) {
+  std::array<unsigned char, 32> digest{};
+  if (bytes.size() > std::numeric_limits<ULONG>::max() ||
+      BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
+                 reinterpret_cast<PUCHAR>(const_cast<char *>(bytes.data())),
+                 static_cast<ULONG>(bytes.size()), digest.data(),
+                 static_cast<ULONG>(digest.size())) < 0)
+    return std::unexpected("Could not hash release bytes.");
+  return DigestText(digest);
 }
 
 bool VerifyReleaseSignature(std::string_view data, std::string_view signature) {

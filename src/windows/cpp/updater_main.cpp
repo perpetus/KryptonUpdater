@@ -15,12 +15,23 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     auto arguments = CommandLineToArgvW(GetCommandLineW(), &count);
     if (!arguments)
       return 1;
+    if (count == 2 &&
+        std::wstring_view(arguments[1]) == L"--supports-channel-head-v1") {
+      LocalFree(arguments);
+      return 0;
+    }
     BackgroundUpdateOptions options;
+    std::filesystem::path handoff;
     bool silent{}, uninstall{};
     for (int index = 1; index < count; ++index) {
       const std::wstring_view arg(arguments[index]);
       if (arg == L"--worker")
         options.worker = true;
+      else if (arg == L"--queued-head-v1")
+        options.queued_head = true;
+      else if (arg == L"--channel-head-v1" && handoff.empty() &&
+               index + 1 < count && arguments[index + 1][0] != L'\0')
+        handoff = arguments[++index];
       else if (arg == L"--browser-start")
         options.browser_start = true;
       else if (arg == L"--check")
@@ -44,6 +55,19 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         silent = true;
     }
     LocalFree(arguments);
+    if (!handoff.empty()) {
+      const auto volume = handoff.root_name().native();
+      if (!handoff.is_absolute() || volume.size() != 2 || volume[1] != L':' ||
+          GetDriveTypeW(handoff.root_path().c_str()) != DRIVE_FIXED ||
+          options.worker || options.queued_head || options.download_only ||
+          options.apply_pending || options.require_delta ||
+          !options.release_file.empty() || uninstall)
+        return ERROR_INVALID_PARAMETER;
+      return static_cast<int>(AcceptBrowserHead(handoff, options));
+    }
+    if (options.queued_head && (!options.worker || options.apply_pending ||
+                                !options.release_file.empty() || uninstall))
+      return ERROR_INVALID_PARAMETER;
     if (uninstall) {
       wchar_t own[32768]{};
       if (!GetModuleFileNameW(nullptr, own, 32768))

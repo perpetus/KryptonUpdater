@@ -159,9 +159,9 @@ std::expected<ContentRelease, std::string>
 ParseContentRelease(std::string_view json, std::string_view repository,
                     std::uint64_t now, bool allow_expired) {
   try {
-    const auto root = release_fields::Parse(json);
-    if (!release_fields::IsDigest(
-            root->getValue<std::string>("installed_inventory_sha256")))
+    const auto root = release_fields::Parse(json, true);
+    if (!root || !release_fields::IsDigest(
+                     root->getValue<std::string>("installed_inventory_sha256")))
       return std::unexpected("Invalid signed installed inventory identity.");
     ContentRelease release;
     release.transport =

@@ -1,6 +1,7 @@
 #include "krypton/updater/windows/install_cleanup.hpp"
 #include "krypton/updater/windows/canonical_payload.hpp"
 #include "krypton/updater/windows/content_update.hpp"
+#include "krypton/updater/windows/update_floor.hpp"
 
 #include "krypton/updater/release_manifest.hpp"
 #include "krypton/updater/windows/chromium_install.hpp"
@@ -100,12 +101,12 @@ std::string CurrentPackage(const fs::path &cache, std::string_view version) {
       std::chrono::duration_cast<std::chrono::seconds>(
           std::chrono::system_clock::now().time_since_epoch())
           .count());
-  const auto release =
-      ParseAnySignedRelease(metadata, now, true);
+  const auto release = ParseAnySignedRelease(metadata, now, true);
   return release && release->version == version ? release->full.sha256
                                                 : std::string{};
 }
-void CleanupUnusedLegacyPackages(const fs::path &cache, std::string_view installed_hash) {
+void CleanupUnusedLegacyPackages(const fs::path &cache,
+                                 std::string_view installed_hash) {
   std::error_code error;
   if (fs::exists(cache / "pending.signed", error) || error)
     return;
@@ -122,7 +123,8 @@ void CleanupUnusedLegacyPackages(const fs::path &cache, std::string_view install
     const auto worker_artifact =
         suffix == L".7z.manifest.json" || suffix == L".7z.manifest.json.sig" ||
         suffix == L".delta" || suffix == L".delta.part" ||
-        (fs::exists(packages / (identity + L".7z.manifest.json"), lookup) && !lookup);
+        (fs::exists(packages / (identity + L".7z.manifest.json"), lookup) &&
+         !lookup);
     if ((suffix == L".7z" || suffix == L".7z.manifest.json" ||
          suffix == L".7z.manifest.json.sig" || suffix == L".delta" ||
          suffix == L".7z.part" || suffix == L".delta.part") &&
@@ -172,6 +174,20 @@ void CleanupPackages(const fs::path &cache,
       (void)VersionManager::RemoveOwnedFile(packages, entry.path());
   });
 }
+void CleanupPartialDownloads(const fs::path &cache) {
+  const auto packages = cache / "packages";
+  Children(packages, [&](const fs::directory_entry &entry) {
+    const auto name = entry.path().filename().wstring();
+    if (!name.ends_with(L".download.part") || name.size() != 78 ||
+        !Digest(std::wstring_view(name).substr(0, 64)) || !Stale(entry))
+      return;
+    const auto lock_path = packages / (name.substr(0, 64) + L".download.lock");
+    const auto lock = OpenUpdateLock(lock_path, false);
+    if (lock && Stale(entry))
+      (void)VersionManager::RemoveOwnedFile(packages, entry.path());
+  });
+}
+
 void CleanupWorkers(const fs::path &cache,
                     const ChromiumInstallation &installed) {
   std::array<wchar_t, 32768> own{};
@@ -227,7 +243,8 @@ void CleanupPendingPayloads(const fs::path &cache) {
       return;
     const auto now = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count());
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
     const auto release = ParseAnySignedRelease(bytes, now, true);
     if (!release)
       return;
@@ -325,8 +342,10 @@ void CleanupInstallArtifacts(const fs::path &application,
       return;
     CleanupWorkspaces(cache);
     CleanupPendingPayloads(cache);
+    CleanupPartialDownloads(cache);
     if (installed_package.empty())
-      CleanupUnusedLegacyPackages(cache, CurrentPackage(cache, installed->version));
+      CleanupUnusedLegacyPackages(cache,
+                                  CurrentPackage(cache, installed->version));
     else
       CleanupPackages(cache, installed_package);
     CleanupWorkers(cache, *installed);

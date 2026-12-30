@@ -20,6 +20,7 @@
 #include "krypton/updater/windows/release_trust.hpp"
 #include "krypton/updater/windows/shell_registrar.hpp"
 #include "krypton/updater/windows/signed_update_service.hpp"
+#include "krypton/updater/windows/update_origin.hpp"
 #include "krypton/updater/windows/version_manager.hpp"
 #include <utility>
 #include <windows.h>
@@ -223,16 +224,15 @@ int UpdaterEngine::ExecuteOffline(const std::filesystem::path &payload_path,
   const bool loaded = verifier.LoadManifest(std::move(*manifest));
   const bool chromium = loaded && verifier.HasFile("chromium-install.manifest");
   const bool complete =
-      chromium
-          ? verifier.HasFile("setup.exe") &&
-                !windows::SelectNativePackageArchive(
-                     verifier.HasFile(windows::kNativePackageArchive),
-                     verifier.HasFile(windows::kBridgePackageArchive))
-                     .empty() &&
-                verifier.HasFile("prerequisites/requirements.manifest")
-          : verifier.HasFile("chrome.exe") &&
-                verifier.HasFile("krypton-launcher.exe") &&
-                verifier.HasFile("krypton-updater.exe");
+      chromium ? verifier.HasFile("setup.exe") &&
+                     !windows::SelectNativePackageArchive(
+                          verifier.HasFile(windows::kNativePackageArchive),
+                          verifier.HasFile(windows::kBridgePackageArchive))
+                          .empty() &&
+                     verifier.HasFile("prerequisites/requirements.manifest")
+               : verifier.HasFile("chrome.exe") &&
+                     verifier.HasFile("krypton-launcher.exe") &&
+                     verifier.HasFile("krypton-updater.exe");
   if (!loaded || !complete) {
     state_machine_.ReportError(
         "The offline manifest is incomplete or contains duplicate paths.");
@@ -385,13 +385,14 @@ int UpdaterEngine::ExecuteOnline() {
     return 1;
   }
   state_machine_.TransitionTo(UpdateState::kChecking);
-  const auto release = windows::FetchInstallRelease(stop_source_.get_token());
+  const auto release = windows::FetchInstallRelease(stop_source_.get_token(),
+                                                    options_.check_only);
   if (!release || cancelled_) {
     state_machine_.ReportError(cancelled_ ? "Installation canceled."
                                           : release.error());
     return 1;
   }
-  if (options_.check_only) {
+  if (options_.check_only || !release->full.size) {
     const auto installed = windows::FindChromiumInstallation();
     const auto current =
         installed
@@ -444,12 +445,9 @@ int UpdaterEngine::ExecuteOnline() {
         {release->full.size, release->full.size, 0.0, 1.0f,
          "Resumed from the verified Krypton download."});
   } else {
-    const auto url = std::format(
-        "https://github.com/{}/releases/download/{}/{}",
-        windows::kReleaseRepository, release->tag, release->full.name);
     windows::HttpDownloader http;
-    const auto download = http.DownloadToFile(
-        url, archive,
+    const auto download = windows::DownloadUpdateAsset(
+        http, *release, release->full, packages, cached,
         [this](const windows::DownloadProgress &progress) {
           const auto fraction =
               progress.total_bytes
@@ -461,29 +459,21 @@ int UpdaterEngine::ExecuteOnline() {
               {progress.bytes_received, progress.total_bytes,
                progress.bytes_per_second, fraction, "Downloading Krypton..."});
         },
-        stop_source_.get_token(), release->full.size);
-    if (cancelled_ || !download ||
-        download->bytes_downloaded != release->full.size ||
-        download->sha256_hex != release->full.sha256) {
+        stop_source_.get_token());
+    if (cancelled_ || !download) {
       state_machine_.ReportError(cancelled_ ? "Installation canceled."
                                             : "The browser download failed its "
                                               "signed size or SHA-256 check.");
       return 1;
     }
-    auto partial = packages / workspace->path().filename();
-    partial += L".part";
-    const OnExit clean_partial([&] {
-      (void)windows::VersionManager::RemoveOwnedFile(packages, partial);
-    });
-    if (!std::filesystem::copy_file(archive, partial, cache_error) ||
-        !MoveFileExW(partial.c_str(), cached.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-      if (!windows::FileMatches(cached, release->full.size,
-                                release->full.sha256)) {
-        state_machine_.ReportError(
-            "Could not retain the verified Krypton download.");
-        return 1;
-      }
+    const auto cache_lock = windows::LockFileForVerification(cached);
+    if (!cache_lock ||
+        !std::filesystem::copy_file(cached, archive, cache_error) ||
+        !windows::FileMatches(archive, release->full.size,
+                              release->full.sha256)) {
+      state_machine_.ReportError(
+          "Could not stage the verified Krypton download.");
+      return 1;
     }
   }
   if (const auto saved = windows::WriteInstallManifest(archive, *release);

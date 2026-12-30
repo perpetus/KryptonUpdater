@@ -2,16 +2,19 @@
 
 #include "krypton/updater/build_target.hpp"
 #include "krypton/updater/content_release.hpp"
-#include "krypton/updater/windows/canonical_payload.hpp"
-#include "krypton/updater/windows/content_update.hpp"
 #include "krypton/updater/release_manifest.hpp"
 #include "krypton/updater/updater_engine.hpp"
+#include "krypton/updater/windows/atomic_update_file.hpp"
 #include "krypton/updater/windows/browser_files.hpp"
+#include "krypton/updater/windows/canonical_payload.hpp"
 #include "krypton/updater/windows/chromium_install.hpp"
+#include "krypton/updater/windows/content_update.hpp"
 #include "krypton/updater/windows/http_downloader.hpp"
 #include "krypton/updater/windows/install_cleanup.hpp"
 #include "krypton/updater/windows/release_security.hpp"
 #include "krypton/updater/windows/release_trust.hpp"
+#include "krypton/updater/windows/update_floor.hpp"
+#include "krypton/updater/windows/update_origin.hpp"
 #include "krypton/updater/windows/version_manager.hpp"
 // clang-format off
 #include <windows.h>
@@ -103,80 +106,37 @@ struct HandleCloser {
 };
 using Handle = std::unique_ptr<void, HandleCloser>;
 Handle g_relaunch_event;
+constexpr wchar_t kQueuedUpdateEvent[] = L"Local\\KryptonSignedUpdateQueued";
+
+// The first byte belongs to the worker that runs, the second to the one that
+// waits for its turn. One waiting worker is enough: it reads the newest
+// accepted head only when its turn comes.
+std::expected<ScopedFileHandle, unsigned long>
+LockWorkerQueue(const fs::path &cache, bool queued) {
+  ScopedFileHandle queue(CreateFileW(
+      (cache / "worker-queue.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL, nullptr));
+  if (queue.get() == INVALID_HANDLE_VALUE)
+    return std::unexpected(GetLastError());
+  OVERLAPPED running{}, waiting{};
+  waiting.Offset = 1;
+  constexpr DWORD now = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
+  if (queued && !LockFileEx(queue.get(), now, 0, 1, 0, &waiting))
+    return std::unexpected(GetLastError());
+  if (!LockFileEx(queue.get(), queued ? LOCKFILE_EXCLUSIVE_LOCK : now, 0, 1, 0,
+                  &running))
+    return std::unexpected(GetLastError());
+  if (queued)
+    UnlockFileEx(queue.get(), 0, 1, 0, &waiting);
+  return queue;
+}
+
 std::uint64_t Now() {
   return static_cast<std::uint64_t>(
       std::chrono::duration_cast<std::chrono::seconds>(
           std::chrono::system_clock::now().time_since_epoch())
           .count());
-}
-DWORD ReplaceOpenFile(const fs::path &temporary, const fs::path &file) {
-  Handle handle(
-      CreateFileW(temporary.c_str(), GENERIC_WRITE | DELETE,
-                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-  if (handle.get() == INVALID_HANDLE_VALUE || !FlushFileBuffers(handle.get()))
-    return GetLastError();
-
-  std::error_code error;
-  const auto destination = fs::absolute(file, error);
-  if (error)
-    return ERROR_INVALID_NAME;
-  const auto &name = destination.native();
-  const size_t name_bytes = name.size() * sizeof(wchar_t);
-  const size_t info_bytes =
-      offsetof(FILE_RENAME_INFO, FileName) + name_bytes + sizeof(wchar_t);
-  auto buffer = std::make_unique<std::byte[]>(info_bytes);
-  auto *info = reinterpret_cast<FILE_RENAME_INFO *>(buffer.get());
-  info->Flags =
-      FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
-  info->FileNameLength = static_cast<DWORD>(name_bytes);
-  std::memcpy(info->FileName, name.c_str(), name_bytes + sizeof(wchar_t));
-  if (SetFileInformationByHandle(handle.get(), FileRenameInfoEx, info,
-                                 static_cast<DWORD>(info_bytes)))
-    return ERROR_SUCCESS;
-  return GetLastError();
-}
-
-bool IsBlockedTarget(const fs::path &file, DWORD error) {
-  if (error != ERROR_ACCESS_DENIED)
-    return false;
-  const DWORD attrs = GetFileAttributesW(file.c_str());
-  return attrs != INVALID_FILE_ATTRIBUTES &&
-         (attrs & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY));
-}
-
-std::expected<void, std::string> Write(const fs::path &file,
-                                       std::string_view value) {
-  auto temporary = file;
-  temporary += ".tmp";
-  std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
-  stream.write(value.data(), static_cast<std::streamsize>(value.size()));
-  stream.close();
-  if (stream) {
-    DWORD error = ReplaceOpenFile(temporary, file);
-    if (error == ERROR_SUCCESS)
-      return {};
-    if (error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED ||
-        error == ERROR_INVALID_FUNCTION ||
-        error == ERROR_CALL_NOT_IMPLEMENTED ||
-        error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED) {
-      constexpr DWORD retry_delays_ms[] = {0, 25, 50, 75, 100};
-      for (const DWORD delay : retry_delays_ms) {
-        if (IsBlockedTarget(file, error))
-          break;
-        if (delay)
-          Sleep(delay);
-        if (MoveFileExW(temporary.c_str(), file.c_str(),
-                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-          return {};
-        error = GetLastError();
-        if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)
-          break;
-      }
-    }
-  }
-  DeleteFileW(temporary.c_str());
-  return std::unexpected("Could not persist verified update metadata.");
 }
 void Log(const fs::path &cache, std::string_view message) {
   const auto path = cache / "update.log";
@@ -197,7 +157,7 @@ void Status(const fs::path &cache, std::string_view state, int progress = 0,
   value.set("updated", Now());
   std::ostringstream stream;
   value.stringify(stream);
-  const auto saved = Write(cache / "status.json", stream.str());
+  const auto saved = WriteUpdateFile(cache / "status.json", stream.str());
   if (!saved)
     Log(cache, saved.error());
 }
@@ -221,12 +181,14 @@ void FinishRequestedRelaunch(const fs::path &cache,
     Log(cache, "Could not reopen Krypton after the requested update relaunch.");
   }
 }
-struct RequestedRelaunch {
+template <class Superseded> struct RequestedRelaunch {
   const fs::path &cache;
   const fs::path &application;
+  const Superseded &superseded;
   ~RequestedRelaunch() noexcept {
     try {
-      FinishRequestedRelaunch(cache, application);
+      if (!superseded())
+        FinishRequestedRelaunch(cache, application);
     } catch (...) {
       // A relaunch failure cannot unwind the update worker.
     }
@@ -268,14 +230,20 @@ RelaunchWorker(const fs::path &cache, const BackgroundUpdateOptions &options) {
   auto proof = executable;
   proof += ".sig";
   if (!VerifyReleaseFile(executable, proof)) {
-    fs::copy_file(current, executable, fs::copy_options::overwrite_existing,
-                  error);
-    if (error)
-      return std::unexpected("Could not stage the updater worker.");
-    fs::copy_file(signature, proof, fs::copy_options::overwrite_existing,
-                  error);
-    if (error || !VerifyReleaseFile(executable, proof))
-      return std::unexpected("Could not verify the staged updater worker.");
+    // The per-digest staging lock keeps the executable and proof paired.
+    const auto staging = OpenUpdateLock(directory / "stage.lock", true);
+    if (!staging)
+      return std::unexpected("Could not lock the updater staging directory.");
+    if (!VerifyReleaseFile(executable, proof)) {
+      const auto bytes = ReadBoundedFile(current, 16 * 1024 * 1024);
+      const auto signed_proof = ReadBoundedFile(signature, 64);
+      if (!bytes || !signed_proof ||
+          !VerifyReleaseSignature(*bytes, *signed_proof) ||
+          Sha256Bytes(*bytes) != hash || !WriteUpdateFile(executable, *bytes) ||
+          !WriteUpdateFile(proof, *signed_proof) ||
+          !VerifyReleaseFile(executable, proof))
+        return std::unexpected("Could not verify the staged updater worker.");
+    }
   }
   auto command =
       std::format(L"\"{}\" --worker --silent{}{}{}", executable.wstring(),
@@ -286,6 +254,8 @@ RelaunchWorker(const fs::path &cache, const BackgroundUpdateOptions &options) {
     command += L" --browser-start";
   if (options.require_delta)
     command += L" --require-delta";
+  if (options.queued_head)
+    command += L" --queued-head-v1";
   if (!options.release_file.empty())
     command +=
         std::format(L" --release-file \"{}\"", options.release_file.wstring());
@@ -337,7 +307,9 @@ BrowserProcesses(const fs::path &application) {
   return processes;
 }
 std::expected<void, std::string> WaitForBrowserExit(const fs::path &application,
-                                                    const fs::path &cache) {
+                                                    const fs::path &cache,
+                                                    HANDLE queued,
+                                                    const auto &superseded) {
   for (;;) {
     auto processes = BrowserProcesses(application);
     if (!processes)
@@ -345,9 +317,18 @@ std::expected<void, std::string> WaitForBrowserExit(const fs::path &application,
     if (processes->empty())
       return {};
     Log(cache, "Update verified; waiting for browser processes to exit.");
-    for (const auto &process : *processes)
-      if (WaitForSingleObject(process.get(), INFINITE) != WAIT_OBJECT_0)
-        return std::unexpected("Could not wait for the browser to close.");
+    for (const auto &process : *processes) {
+      const HANDLE events[] = {queued, process.get()};
+      for (;;) {
+        const auto result = WaitForMultipleObjects(2, events, FALSE, INFINITE);
+        if (result == WAIT_OBJECT_0 && !superseded())
+          continue;
+        if (result != WAIT_OBJECT_0 + 1)
+          return std::unexpected(
+              "Update wait ended before the browser closed.");
+        break;
+      }
+    }
     // Re-snapshot only after process exit events, including processes created
     // while the download or a previous process was still running.
   }
@@ -378,11 +359,12 @@ bool ExecutablesUnlocked(const ChromiumInstallation &installation) {
 }
 // Restart Manager names only user-mode processes that still hold the file.
 // Kernel-mode opens and handles closed before the query are not reported.
-std::string DescribeLockOwners(const fs::path &file) {
+std::expected<std::vector<RM_PROCESS_INFO>, std::string_view>
+FindLockOwners(const fs::path &file) {
   DWORD session{};
   wchar_t key[CCH_RM_SESSION_KEY + 1]{};
   if (RmStartSession(&session, 0, key) != ERROR_SUCCESS)
-    return "lock owners unavailable";
+    return std::unexpected("lock owners unavailable");
   struct Session {
     DWORD value;
     ~Session() { RmEndSession(value); }
@@ -392,20 +374,56 @@ std::string DescribeLockOwners(const fs::path &file) {
   DWORD reboot{};
   if (RmRegisterResources(session, 1, &path, 0, nullptr, 0, nullptr) !=
       ERROR_SUCCESS)
-    return "lock owners unavailable";
+    return std::unexpected("lock owners unavailable");
   const auto query = RmGetList(session, &needed, &count, nullptr, &reboot);
   if (query == ERROR_SUCCESS)
-    return "no lock owner reported";
+    return std::vector<RM_PROCESS_INFO>{};
   if (query != ERROR_MORE_DATA || !needed || needed > 1024)
-    return "lock owners unavailable";
+    return std::unexpected("lock owners unavailable");
   std::vector<RM_PROCESS_INFO> owners(needed);
   count = needed;
   if (RmGetList(session, &needed, &count, owners.data(), &reboot) !=
       ERROR_SUCCESS)
-    return "lock owners changed";
+    return std::unexpected("lock owners changed");
+  owners.resize(count);
+  return owners;
+}
+
+std::expected<ScopedFileHandle, unsigned long>
+LockUpdateWorker(const fs::path &cache, bool queued) {
+  const auto path = cache / "worker.lock";
+  auto lock = OpenUpdateLock(path, queued);
+  if (lock || !queued || lock.error() != ERROR_SHARING_VIOLATION)
+    return lock;
+  // A helper from before the queue protocol holds only worker.lock.
+  // Wait on its process handle, with identity checked against Restart Manager.
+  const auto owners = FindLockOwners(path);
+  if (!owners)
+    return lock;
+  for (const auto &owner : *owners) {
+    const auto &previous = owner.Process;
+    if (previous.dwProcessId == GetCurrentProcessId())
+      continue;
+    const Handle process(
+        OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                    previous.dwProcessId));
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (process &&
+        GetProcessTimes(process.get(), &created, &exited, &kernel, &user) &&
+        CompareFileTime(&created, &previous.ProcessStartTime) == 0)
+      WaitForSingleObject(process.get(), INFINITE);
+  }
+  return OpenUpdateLock(path, true);
+}
+
+std::string DescribeLockOwners(const fs::path &file) {
+  const auto owners = FindLockOwners(file);
+  if (!owners)
+    return std::string(owners.error());
+  if (owners->empty())
+    return "no lock owner reported";
   std::string names;
-  for (UINT index = 0; index < count; ++index) {
-    const auto &owner_info = owners[index];
+  for (const auto &owner_info : *owners) {
     const std::wstring_view service(owner_info.strServiceShortName);
     const std::wstring_view name =
         service.empty() ? std::wstring_view(owner_info.strAppName) : service;
@@ -425,10 +443,12 @@ constexpr auto kFirstLockRecheck = std::chrono::milliseconds(50);
 constexpr auto kLongestLockRecheck = std::chrono::milliseconds(1000);
 std::expected<void, std::string>
 WaitForExecutableLocks(const ChromiumInstallation &installed,
-                       const fs::path &cache) {
+                       const fs::path &cache, HANDLE queued,
+                       const auto &superseded) {
   using Clock = std::chrono::steady_clock;
   for (;;) {
-    if (const auto exited = WaitForBrowserExit(installed.application, cache);
+    if (const auto exited = WaitForBrowserExit(installed.application, cache,
+                                               queued, superseded);
         !exited)
       return std::unexpected(exited.error());
     const auto closed = Clock::now();
@@ -458,8 +478,11 @@ WaitForExecutableLocks(const ChromiumInstallation &installed,
         return std::unexpected("Browser files remain locked. The update is "
                                "retained for the next startup.");
       }
-      Sleep(static_cast<DWORD>(
-          std::min(delay, kExecutableLockGrace - waited).count()));
+      const auto woke = WaitForSingleObject(
+          queued, static_cast<DWORD>(
+                      std::min(delay, kExecutableLockGrace - waited).count()));
+      if (woke == WAIT_OBJECT_0 && superseded())
+        return std::unexpected("A newer update was queued.");
       delay = std::min(delay * 2, kLongestLockRecheck);
       const auto processes = BrowserProcesses(installed.application);
       if (!processes)
@@ -476,9 +499,9 @@ struct UpdateObserver final : IUpdaterObserver {
   void OnError(std::string_view message) override { error = message; }
 };
 std::expected<void, std::string>
-Download(HttpDownloader &http, const std::string &url, const SignedAsset &asset,
-         const fs::path &destination, const fs::path &cache,
-         const fs::path &local_source = {}) {
+Download(HttpDownloader &http, const SignedRelease &release,
+         const SignedAsset &asset, const fs::path &destination,
+         const fs::path &cache, const fs::path &local_source = {}) {
   if (FileMatches(destination, asset.size, asset.sha256))
     return {};
   auto partial = destination;
@@ -499,39 +522,22 @@ Download(HttpDownloader &http, const std::string &url, const SignedAsset &asset,
     return {};
   }
   int last_percent = -1;
-  const auto downloaded = http.DownloadToFile(
-      url, partial,
-      [&](const DownloadProgress &progress) {
-        const auto percent =
-            static_cast<int>(progress.bytes_received * 100 / asset.size);
-        if (percent != last_percent) {
-          last_percent = percent;
-          Status(cache, "downloading", percent);
-        }
-      },
-      {}, asset.size);
-  if (!downloaded)
-    Log(cache, DescribeHttpFailure(downloaded.error()));
-  if (!downloaded || downloaded->bytes_downloaded != asset.size ||
-      downloaded->sha256_hex != asset.sha256) {
-    std::error_code ignored;
-    fs::remove(partial, ignored);
-    return std::unexpected(
-        "The update download failed its signed size or SHA-256 check.");
-  }
-  if (!MoveFileExW(partial.c_str(), destination.c_str(),
-                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-    return std::unexpected("Could not commit the verified download.");
-  return {};
+  const auto downloaded =
+      DownloadUpdateAsset(http, release, asset, cache / "packages", destination,
+                          [&](const DownloadProgress &progress) {
+                            const auto percent = static_cast<int>(
+                                progress.bytes_received * 100 / asset.size);
+                            if (percent != last_percent) {
+                              last_percent = percent;
+                              Status(cache, "downloading", percent);
+                            }
+                          });
+  return downloaded;
 }
 std::expected<std::string, std::string>
 RunWorker(const BackgroundUpdateOptions &options,
-          ChromiumInstallation installed, const fs::path &cache) {
-  Handle lock(CreateFileW((cache / "worker.lock").c_str(),
-                          GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
-                          FILE_ATTRIBUTE_NORMAL, nullptr));
-  if (lock.get() == INVALID_HANDLE_VALUE)
-    return "An update worker is already running.";
+          ChromiumInstallation installed, const fs::path &cache, HANDLE queued,
+          std::uint64_t &attempted, const auto &superseded) {
   const auto pending_path = cache / "pending.signed";
   std::error_code pending_error;
   if (fs::exists(pending_path, pending_error) && !pending_error) {
@@ -539,7 +545,8 @@ RunWorker(const BackgroundUpdateOptions &options,
     const auto current = ParseBrowserVersion(installed.version);
     if (staged && current) {
       const auto next = ParseBrowserVersion(staged->version);
-      if (next && *next <= *current && fs::remove(pending_path, pending_error) && !pending_error)
+      if (next && *next <= *current &&
+          fs::remove(pending_path, pending_error) && !pending_error)
         ClearObsoleteContentUpdate(cache, *staged);
     }
   }
@@ -548,7 +555,6 @@ RunWorker(const BackgroundUpdateOptions &options,
                                       L"Local\\KryptonSignedUpdateRelaunch"));
   if (!g_relaunch_event)
     return std::unexpected("Could not create the update relaunch event.");
-  ResetEvent(g_relaunch_event.get());
   Status(cache, "checking");
   const auto packages = cache / "packages";
   std::error_code error;
@@ -567,117 +573,143 @@ RunWorker(const BackgroundUpdateOptions &options,
       return message;
     }
     const ScopedDownloadEcoQoS eco_qos(automatic_download);
-    const auto endpoint =
-        std::format("https://github.com/{}/releases/latest/"
-                    "download/{}",
-                    kReleaseRepository, kContentReleaseMetadata);
-    auto bytes = std::expected<std::string, HttpFailure>(
-        std::unexpected(HttpError::kNotFound));
+    const auto current = ParseBrowserVersion(installed.version);
+    if (!current)
+      return std::unexpected(current.error());
+    std::string bytes;
+    std::string proof;
     bool resumed_pending = false;
-    auto proof = std::expected<std::string, HttpFailure>(
-        std::unexpected(HttpError::kNotFound));
-    if (options.release_file.empty()) {
-      bytes = http.GetString(endpoint);
-      proof = http.GetString(endpoint + ".sig");
-    } else {
+    if (!options.release_file.empty()) {
       const auto metadata =
           ReadBoundedFile(options.release_file, 16 * 1024 * 1024);
       const auto signature =
           ReadBoundedFile(Suffixed(options.release_file, L".sig"), 64);
       if (!metadata || !signature)
         return std::unexpected(
-            "The signed local release metadata is missing or oversized.");
+            "The local signed release is missing or oversized.");
       bytes = *metadata;
       proof = *signature;
-    }
-    if (!bytes || !proof) {
-      Log(cache,
-          std::format("Release metadata fetch: {}; signature fetch: {}",
-                      bytes ? "OK" : DescribeHttpFailure(bytes.error()),
-                      proof ? "OK" : DescribeHttpFailure(proof.error())));
-      std::error_code pending_lookup;
-      const bool has_pending = fs::exists(pending, pending_lookup);
-      if (pending_lookup)
-        return std::unexpected("Could not inspect the staged update state.");
-      if (!options.check_only && has_pending) {
-        Log(cache, "GitHub is unavailable; resuming the previously signed "
-                   "pending update.");
-        const auto envelope = ReadBoundedFile(pending, 16 * 1024 * 1024 + 64);
-        if (!envelope || envelope->size() <= 64)
+    } else {
+      std::string cached, validator;
+      {
+        const auto floor = UpdateFloor::Lock(cache, Now(), true);
+        if (!floor)
+          return std::unexpected(
+              "Could not read the authenticated update floor.");
+        cached = floor->head_bytes();
+      }
+      if (!cached.empty() && automatic_download && !options.queued_head) {
+        const auto binding = Sha256Bytes(cached);
+        const auto record =
+            ReadBoundedFile(cache / "channel-head-v1.etag", 1089);
+        if (binding && record && record->starts_with(*binding + "\n"))
+          validator = record->substr(65);
+      }
+      bool older_head = false;
+      const auto accept = [&](const DiscoveredHead &found) {
+        if (found.head.version < *current) {
+          older_head = true;
+          return false;
+        }
+        const auto floor = UpdateFloor::Lock(cache, Now(), true);
+        return floor && floor->Allows(found.head, found.envelope, *current) &&
+               floor->SaveHead(found.envelope);
+      };
+      auto discovered = [&]() -> std::expected<DiscoveredHead, std::string> {
+        if (!options.queued_head)
+          return DiscoverChannelHead(http, Now(), !automatic_download, {},
+                                     cached, validator, accept);
+        auto accepted = ParseChannelHead(cached, Now());
+        if (!accepted)
+          return std::unexpected(accepted.error());
+        return DiscoveredHead{std::move(*accepted), std::move(cached), {}};
+      }();
+      if (discovered) {
+        attempted = discovered->head.sequence;
+        if (options.queued_head && !accept(*discovered))
+          return std::unexpected(
+              "The queued head was rejected by the rollback floor.");
+        if (discovered->primary) {
+          const auto tag_file = cache / "channel-head-v1.etag";
+          if (discovered->etag.empty() || discovered->etag.size() > 1024) {
+            std::error_code ignored;
+            fs::remove(tag_file, ignored);
+          } else if (const auto binding = Sha256Bytes(discovered->envelope)) {
+            const auto entry = *binding + "\n" + discovered->etag;
+            if (ReadBoundedFile(tag_file, 1089) != entry)
+              (void)WriteUpdateFile(tag_file, entry);
+          }
+        }
+        if (discovered->head.version == *current) {
+          Status(cache, "up_to_date", 100, installed.version);
+          return "Krypton is up to date.";
+        }
+        if (options.check_only) {
+          Status(cache, "available", 0, discovered->head.version_text);
+          return "A verified Krypton update is available: " +
+                 discovered->head.version_text;
+        }
+      } else if (options.queued_head) {
+        return std::unexpected(discovered.error());
+      } else if (older_head) {
+        Status(cache, "up_to_date", 100, installed.version);
+        return "Krypton is up to date.";
+      }
+      const auto details = FetchReleaseDetails(
+          http, Now(), discovered ? &discovered->head : nullptr);
+      if (details) {
+        bytes = details->json;
+        proof = details->signature;
+      } else if (!discovered && !options.check_only &&
+                 fs::exists(pending, error) && !error) {
+        const auto saved = ReadBoundedFile(pending, 16 * 1024 * 1024 + 64);
+        if (!saved || saved->size() <= 64)
           return std::unexpected("The pending update metadata is invalid.");
         resumed_pending = true;
-        bytes = envelope->substr(64);
-        proof = envelope->substr(0, 64);
-      } else if (!bytes && !proof &&
-                 bytes.error().kind == HttpError::kNotFound &&
-                 proof.error().kind == HttpError::kNotFound) {
-        const auto repository_api =
-            std::format("https://api.github.com/repos/{}", kReleaseRepository);
-        const auto latest = http.GetString(repository_api + "/releases/latest");
-        if (!latest)
-          Log(cache, std::format("Latest stable release lookup: {}",
-                                 DescribeHttpFailure(latest.error())));
-        // A missing stable release is normal for a prerelease-only repository.
-        // Confirm the repository exists; missing assets in an existing stable
-        // release, authorization failures, and network failures remain errors.
-        if (!latest && latest.error().kind == HttpError::kNotFound &&
-            http.GetString(repository_api).has_value()) {
-          Status(cache, "up_to_date", 100, installed.version);
-          return "No stable Krypton update is available. Testing prereleases "
-                 "can be installed manually.";
-        }
-        return std::unexpected("Could not fetch signed GitHub release "
-                               "metadata. No changes were made.");
+        bytes = saved->substr(64);
+        proof = saved->substr(0, 64);
       } else {
-        return std::unexpected("Could not fetch signed GitHub release "
-                               "metadata. No changes were made.");
+        return std::unexpected(details.error());
       }
     }
-    if (!VerifyReleaseSignature(*bytes, *proof))
-      return std::unexpected("GitHub release signature verification failed.");
-    const auto release = ParseAnySignedRelease(*bytes, Now());
+    if (!VerifyReleaseSignature(bytes, proof))
+      return std::unexpected("Release signature verification failed.");
+    const auto release = ParseAnySignedRelease(bytes, Now());
     if (!release)
       return std::unexpected(release.error());
-    if (release->schema != 2 && !resumed_pending && options.release_file.empty())
+    attempted = release->sequence;
+    if (release->schema != 2 && !resumed_pending &&
+        options.release_file.empty())
       return std::unexpected("Expected versioned release metadata.");
-    const auto current = ParseBrowserVersion(installed.version);
     const auto next = ParseBrowserVersion(release->version);
-    if (!current || !next)
-      return std::unexpected(
-          "Could not compare installed and published browser versions.");
-    const auto accepted = cache / "accepted.signed";
-    std::error_code checkpoint_error;
-    const bool has_checkpoint = fs::exists(accepted, checkpoint_error);
-    if (checkpoint_error)
-      return std::unexpected("The stored release checkpoint could not be inspected.");
-    if (has_checkpoint) {
-      const auto highest = LoadRelease(accepted, true);
-      const auto previous = ReadBoundedFile(accepted, 16 * 1024 * 1024 + 64);
-      if (!highest || !previous)
-        return std::unexpected(
-            "The stored release checkpoint could not be verified.");
-      const auto high_version = ParseBrowserVersion(highest->version);
-      if (!high_version || release->schema < highest->schema ||
-          release->sequence < highest->sequence ||
-          *next < *high_version ||
-          (release->sequence == highest->sequence &&
-           *bytes != std::string_view(*previous).substr(64)))
+    if (!next)
+      return std::unexpected(next.error());
+    if (*next < *current) {
+      Status(cache, "up_to_date", 100, installed.version);
+      return "Krypton is up to date.";
+    }
+    const auto envelope = proof + bytes;
+    {
+      const auto floor = UpdateFloor::Lock(cache, Now(), true);
+      if (!floor || !floor->Allows(*release, bytes))
         return std::unexpected(
             "Release rollback or conflicting metadata was rejected.");
+      if (!resumed_pending) {
+        if (const auto saved =
+                WriteUpdateFile(cache / "accepted.signed", envelope);
+            !saved)
+          return std::unexpected(saved.error());
+      }
     }
-    if (*next <= *current) {
+    if (*next == *current) {
       Status(cache, "up_to_date", 100, installed.version);
-      return "Krypton is up to date; no downgrade was attempted.";
+      return "Krypton is up to date.";
     }
     if (options.check_only) {
       Status(cache, "available", 0, release->version);
       return "A verified Krypton update is available: " + release->version;
     }
     const auto archive = packages / (release->full.sha256 + ".7z");
-    const auto asset_url = [&](const SignedAsset &asset) {
-      return std::format("https://github.com/{}/releases/download/{}/{}",
-                         kReleaseRepository, release->tag, asset.name);
-    };
     const auto local_asset = [&](const SignedAsset &asset) {
       return options.release_file.empty()
                  ? fs::path{}
@@ -685,17 +717,19 @@ RunWorker(const BackgroundUpdateOptions &options,
     };
     if (release->schema == 2) {
       const auto staged = StageSignedContent(
-          *bytes, installed.version, installed.application, cache, options.require_delta, Now(),
+          bytes, installed.version, installed.application, cache,
+          options.require_delta, Now(),
           [&](const SignedAsset &asset, const fs::path &destination) {
-            return Download(http, asset_url(asset), asset, destination, cache,
+            return Download(http, *release, asset, destination, cache,
                             local_asset(asset));
           },
           [&](std::string_view message) { Log(cache, message); });
       if (!staged)
         return std::unexpected(staged.error());
     } else {
-      bool ready = !options.require_delta &&
-                   FileMatches(archive, release->full.size, release->full.sha256);
+      bool ready =
+          !options.require_delta &&
+          FileMatches(archive, release->full.size, release->full.sha256);
       if (!ready) {
         for (const auto &delta : release->deltas) {
           if (delta.base_version != installed.version)
@@ -705,9 +739,8 @@ RunWorker(const BackgroundUpdateOptions &options,
           if (!base_hash || *base_hash != delta.base_sha256)
             continue;
           const auto patch = packages / (delta.asset.sha256 + ".delta");
-          const auto downloaded =
-              Download(http, asset_url(delta.asset), delta.asset, patch, cache,
-                       local_asset(delta.asset));
+          const auto downloaded = Download(http, *release, delta.asset, patch,
+                                           cache, local_asset(delta.asset));
           if (!downloaded) {
             Log(cache, downloaded.error());
             continue;
@@ -722,10 +755,11 @@ RunWorker(const BackgroundUpdateOptions &options,
               MoveFileExW(reconstructed.c_str(), archive.c_str(),
                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             ready = true;
-            Log(cache, std::format("Verified {} delta reconstruction completed: "
-                                   "{} bytes; full package {} bytes.",
-                                   delta.algorithm, delta.asset.size,
-                                   release->full.size));
+            Log(cache,
+                std::format("Verified {} delta reconstruction completed: "
+                            "{} bytes; full package {} bytes.",
+                            delta.algorithm, delta.asset.size,
+                            release->full.size));
             break;
           }
           fs::remove(reconstructed, error);
@@ -737,25 +771,34 @@ RunWorker(const BackgroundUpdateOptions &options,
         if (options.require_delta)
           return std::unexpected("No matching signed delta could be applied; "
                                  "full-package fallback is disabled.");
-        const auto downloaded =
-            Download(http, asset_url(release->full), release->full, archive,
-                     cache, local_asset(release->full));
+        const auto downloaded = Download(http, *release, release->full, archive,
+                                         cache, local_asset(release->full));
         if (!downloaded)
           return std::unexpected(downloaded.error());
         Log(cache, "Full signed update package downloaded and verified.");
       }
     }
-    // Publish checkpoint and pending files only after authenticating the entire
-    // package. Interrupted writes fail closed on the next startup.
-    const auto envelope = *proof + *bytes;
-    for (const auto &path : {accepted, pending}) {
-      if (const auto saved = Write(path, envelope); !saved)
-        return std::unexpected(saved.error());
-    }
+    if (const auto saved = WriteUpdateFile(pending, envelope); !saved)
+      return std::unexpected(saved.error());
   }
-  auto release = LoadRelease(pending);
+  const auto ReadyRelease = [&]() -> std::expected<SignedRelease, std::string> {
+    const auto envelope = ReadBoundedFile(pending, 16 * 1024 * 1024 + 64);
+    if (!envelope || envelope->size() <= 64)
+      return std::unexpected("The pending release is missing.");
+    const auto json = std::string_view(*envelope).substr(64);
+    if (!VerifyReleaseSignature(json,
+                                std::string_view(*envelope).substr(0, 64)))
+      return std::unexpected("The pending release signature is invalid.");
+    auto release = ParseAnySignedRelease(json, Now());
+    const auto floor = UpdateFloor::Lock(cache, Now(), true);
+    if (!release || !floor || !floor->Allows(*release, json))
+      return std::unexpected("The pending release is invalid or superseded.");
+    return release;
+  };
+  auto release = ReadyRelease();
   if (!release)
     return std::unexpected(release.error());
+  attempted = release->sequence;
   if (options.download_only) {
     // Standalone setup can finish while the worker is downloading a release.
     const auto latest_install = FindChromiumInstallation();
@@ -766,8 +809,7 @@ RunWorker(const BackgroundUpdateOptions &options,
     const auto staged_version = ParseBrowserVersion(release->version);
     if (latest_version && staged_version &&
         *staged_version <= *latest_version &&
-        !HasWaitingProgram(latest_install->application, error) &&
-        !error) {
+        !HasWaitingProgram(latest_install->application, error) && !error) {
       if (fs::remove(pending, error) && !error)
         ClearObsoleteContentUpdate(cache, *release);
       Status(cache, "up_to_date", 100, latest_install->version);
@@ -778,12 +820,15 @@ RunWorker(const BackgroundUpdateOptions &options,
          "The verified update will install when Krypton closes.");
   if (options.download_only)
     return "The signed update is downloaded and staged: " + release->version;
-  if (const auto waited = WaitForExecutableLocks(installed, cache); !waited) {
+  if (const auto waited =
+          WaitForExecutableLocks(installed, cache, queued, superseded);
+      !waited) {
     // The update stays staged; still reopen a browser the user relaunched.
-    FinishRequestedRelaunch(cache, installed.application);
+    if (!superseded())
+      FinishRequestedRelaunch(cache, installed.application);
     return std::unexpected(waited.error());
   }
-  const RequestedRelaunch relaunch{cache, installed.application};
+  const RequestedRelaunch relaunch{cache, installed.application, superseded};
   // Registration may have changed while waiting for a different installer.
   const auto current_install = FindChromiumInstallation();
   if (!current_install || current_install->application != installed.application)
@@ -802,7 +847,7 @@ RunWorker(const BackgroundUpdateOptions &options,
     return "The staged update is no longer newer than the installed browser.";
   }
   // Revalidate freshness and identity after waiting for the browser to close.
-  const auto refreshed = LoadRelease(pending);
+  const auto refreshed = ReadyRelease();
   if (!refreshed)
     return std::unexpected(refreshed.error());
   if (refreshed->version != release->version ||
@@ -820,15 +865,14 @@ RunWorker(const BackgroundUpdateOptions &options,
   EngineOptions engine_options;
   if (release->schema == 2) {
     const auto ready = EnsurePreparedContent(
-        *release, current_install->version, current_install->application,
-        cache, pending, options.require_delta,
-        Now(),
+        *release, current_install->version, current_install->application, cache,
+        pending, options.require_delta, Now(),
         [&](const SignedAsset &asset, const fs::path &destination) {
-          const auto url = std::format("https://github.com/{}/releases/download/{}/{}",
-              kReleaseRepository, release->tag, asset.name);
-          const auto local = options.release_file.empty() ? fs::path{} :
-              options.release_file.parent_path() / asset.name;
-          return Download(http, url, asset, destination, cache, local);
+          const auto local =
+              options.release_file.empty()
+                  ? fs::path{}
+                  : options.release_file.parent_path() / asset.name;
+          return Download(http, *release, asset, destination, cache, local);
         },
         [&](std::string_view message) { Log(cache, message); });
     if (!ready)
@@ -837,7 +881,8 @@ RunWorker(const BackgroundUpdateOptions &options,
   } else {
     const auto archive = packages / (release->full.sha256 + ".7z");
     if (!FileMatches(archive, release->full.size, release->full.sha256))
-      return std::unexpected("The staged update no longer matches its signed hash.");
+      return std::unexpected(
+          "The staged update no longer matches its signed hash.");
     if (const auto saved = WriteInstallManifest(archive, *release); !saved)
       return std::unexpected(saved.error());
     engine_options.custom_package_path = archive;
@@ -849,6 +894,10 @@ RunWorker(const BackgroundUpdateOptions &options,
   Status(cache, "installing", 100, release->version);
   Log(cache, "Browser processes exited and executable locks cleared; applying "
              "verified update.");
+  const auto final_release = ReadyRelease();
+  if (!final_release || final_release->sequence != release->sequence)
+    return std::unexpected(
+        "The pending release was superseded before installation.");
   if (engine.Execute() != 0) {
     return std::unexpected("Update installation failed: " + observer.error);
   }
@@ -868,61 +917,129 @@ RunWorker(const BackgroundUpdateOptions &options,
 }
 } // namespace
 std::expected<SignedRelease, std::string>
-FetchInstallRelease(std::stop_token stop) {
+FetchInstallRelease(std::stop_token stop, bool discovery_only) {
   HttpDownloader http;
-  const auto endpoint =
-      std::format("https://github.com/{}/releases/latest/"
-                  "download/{}",
-                  kReleaseRepository, kContentReleaseMetadata);
-  const auto bytes = http.GetString(endpoint, stop);
-  if (!bytes)
-    return std::unexpected(
-        std::format("Could not fetch the stable release: {}.",
-                    HttpErrorToString(bytes.error().kind)));
-  const auto proof = http.GetString(endpoint + ".sig", stop);
-  if (!proof || !VerifyReleaseSignature(*bytes, *proof))
-    return std::unexpected(
-        "The stable release signature could not be verified.");
-  auto content = ParseVerifiedContentRelease(*bytes, Now());
-  if (!content)
-    return std::unexpected(content.error());
-  auto release = std::move(content->transport);
-  if (const auto installed = FindChromiumInstallation()) {
-    const auto checkpoint =
-        installed->application.parent_path() / "Update/accepted.signed";
+  const auto installed = FindChromiumInstallation();
+  const auto current =
+      installed ? ParseBrowserVersion(installed->version)
+                : std::expected<BrowserVersion, std::string>(BrowserVersion{});
+  if (!current)
+    return std::unexpected(current.error());
+  std::filesystem::path cache;
+  if (installed) {
+    cache = installed->application.parent_path() / "Update";
     std::error_code error;
-    if (fs::exists(checkpoint, error)) {
-      const auto highest = LoadRelease(checkpoint, true);
-      const auto previous = ReadBoundedFile(checkpoint, 16 * 1024 * 1024 + 64);
-      if (!highest || !previous)
-        return std::unexpected(
-            "The stored release checkpoint could not be verified.");
-      const auto next_version = ParseBrowserVersion(release.version);
-      const auto high_version = ParseBrowserVersion(highest->version);
-      if (!next_version || !high_version || release.schema < highest->schema ||
-          release.sequence < highest->sequence ||
-          *next_version < *high_version ||
-          (release.sequence == highest->sequence &&
-           *bytes != std::string_view(*previous).substr(64)))
-        return std::unexpected(
-            "Release rollback or conflicting metadata was rejected.");
-    } else if (error) {
-      return std::unexpected(
-          "The stored release checkpoint could not be inspected.");
-    }
+    fs::create_directories(cache, error);
+    if (error)
+      return std::unexpected("Could not open the update checkpoint directory.");
   }
-  return release;
+  bool older_head = false;
+  const auto accept = [&](const DiscoveredHead &found) {
+    if (found.head.version < *current) {
+      older_head = true;
+      return false;
+    }
+    if (!installed)
+      return true;
+    const auto floor = UpdateFloor::Lock(cache, Now(), true);
+    return floor && floor->Allows(found.head, found.envelope, *current) &&
+           floor->SaveHead(found.envelope);
+  };
+  const auto discovered =
+      DiscoverChannelHead(http, Now(), true, stop, {}, {}, accept);
+  if ((discovered &&
+       (discovery_only || discovered->head.version == *current)) ||
+      (!discovered && older_head)) {
+    SignedRelease result;
+    result.version =
+        discovered ? discovered->head.version_text : installed->version;
+    return result;
+  }
+  auto details = FetchReleaseDetails(
+      http, Now(), discovered ? &discovered->head : nullptr, stop);
+  if (!details)
+    return std::unexpected(details.error());
+  const auto next = ParseBrowserVersion(details->release.version);
+  if (!next)
+    return std::unexpected(next.error());
+  if (*next < *current) {
+    SignedRelease result;
+    result.version = installed->version;
+    return result;
+  }
+  if (installed) {
+    const auto floor = UpdateFloor::Lock(cache, Now(), true);
+    if (!floor || !floor->Allows(details->release, details->json))
+      return std::unexpected(
+          "Release rollback or conflicting metadata was rejected.");
+    if (const auto saved = WriteUpdateFile(cache / "accepted.signed",
+                                           details->signature + details->json);
+        !saved)
+      return std::unexpected(saved.error());
+  }
+  return std::move(details->release);
 }
+
+unsigned long AcceptBrowserHead(const std::filesystem::path &file,
+                                BackgroundUpdateOptions options) {
+  const auto installed = FindChromiumInstallation();
+  if (!installed)
+    return 1;
+  const auto current = ParseBrowserVersion(installed->version);
+  if (!current)
+    return 1;
+  std::error_code error;
+  const auto input = LockFileForVerification(file);
+  if (!input || GetFileType(input.get()) != FILE_TYPE_DISK)
+    return 1;
+  std::array<char, kChannelHeadLimit + 1> buffer{};
+  DWORD size{};
+  if (!ReadFile(input.get(), buffer.data(), static_cast<DWORD>(buffer.size()),
+                &size, nullptr))
+    return 1;
+  if (size > kChannelHeadLimit)
+    return ERROR_INVALID_DATA;
+  const std::string_view candidate(buffer.data(), size);
+  const auto head = ParseChannelHead(candidate, Now());
+  if (!head)
+    return ERROR_INVALID_DATA;
+  const auto cache = installed->application.parent_path() / "Update";
+  fs::create_directories(cache, error);
+  if (error)
+    return 1;
+  {
+    const auto floor = UpdateFloor::Lock(cache, Now());
+    if (!floor)
+      return floor.error() == ERROR_SHARING_VIOLATION ? ERROR_SHARING_VIOLATION
+                                                      : 1;
+    if (!floor->Allows(*head, candidate, *current))
+      return ERROR_INVALID_DATA;
+    if (!floor->SaveHead(candidate))
+      return 1;
+  }
+  if (head->version == *current || options.check_only)
+    return 0;
+  options.queued_head = true;
+  const auto launched = RelaunchWorker(cache, options);
+  if (launched) {
+    const Handle queued(
+        CreateEventW(nullptr, FALSE, FALSE, kQueuedUpdateEvent));
+    if (queued)
+      SetEvent(queued.get());
+  }
+  return launched ? 0 : 1;
+}
+
 std::expected<void, std::string>
 WriteInstallManifest(const fs::path &archive, const SignedRelease &release) {
   const auto signature = DecodePackageSignature(release.package_signature);
   if (!VerifyReleaseSignature(release.package_manifest, signature))
     return std::unexpected("The package file manifest signature is invalid.");
-  if (const auto saved =
-          Write(Suffixed(archive, L".manifest.json"), release.package_manifest);
+  if (const auto saved = WriteUpdateFile(Suffixed(archive, L".manifest.json"),
+                                         release.package_manifest);
       !saved)
     return std::unexpected(saved.error());
-  return Write(Suffixed(archive, L".manifest.json.sig"), signature);
+  return WriteUpdateFile(Suffixed(archive, L".manifest.json.sig"), signature);
 }
 std::expected<std::string, std::string>
 RunSignedUpdate(const BackgroundUpdateOptions &options) {
@@ -949,9 +1066,40 @@ RunSignedUpdate(const BackgroundUpdateOptions &options) {
   signature += ".sig";
   if (!VerifyReleaseFile(executable, signature))
     return std::unexpected("The update worker release signature is invalid.");
-  auto result = RunWorker(options, *installed, cache);
-  if (!result)
-    Status(cache, "error", 0, {}, result.error());
+  const auto queue = LockWorkerQueue(cache, options.queued_head);
+  if (!queue) {
+    if (queue.error() == ERROR_LOCK_VIOLATION)
+      return "An update worker is already running.";
+    return std::unexpected("Could not enter the update worker queue.");
+  }
+  const auto lock = LockUpdateWorker(cache, options.queued_head);
+  if (!lock) {
+    if (lock.error() == ERROR_SHARING_VIOLATION)
+      return options.queued_head
+                 ? "The accepted head is retained while an older helper runs."
+                 : "An update worker is already running.";
+    return std::unexpected("Could not enter the update worker.");
+  }
+  const auto latest = FindChromiumInstallation();
+  if (!latest || latest->application != installed->application)
+    return std::unexpected(
+        "The installation changed before the worker started.");
+  const Handle queued(CreateEventW(nullptr, FALSE, FALSE, kQueuedUpdateEvent));
+  if (!queued)
+    return std::unexpected("Could not create the update queue event.");
+  std::uint64_t attempted{};
+  const auto superseded = [&]() {
+    const auto floor = UpdateFloor::Lock(cache, Now(), true);
+    return attempted && floor && floor->head_sequence() > attempted;
+  };
+  auto result =
+      RunWorker(options, *latest, cache, queued.get(), attempted, superseded);
+  if (!result) {
+    if (superseded())
+      result = "A newer accepted update superseded this worker.";
+    else
+      Status(cache, "error", 0, {}, result.error());
+  }
   Log(cache, result ? *result : result.error());
   return result;
 }

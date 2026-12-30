@@ -12,6 +12,7 @@ struct SignedAsset {
   std::string name;
   std::string sha256;
   std::uint64_t size{};
+  std::vector<std::string> urls;
 };
 struct ReleaseDelta {
   SignedAsset asset;
@@ -22,6 +23,7 @@ struct ReleaseDelta {
 struct SignedRelease {
   std::string version;
   std::uint64_t sequence{};
+  std::uint64_t issued{};
   std::uint64_t expires{};
   SignedAsset full;
   std::vector<ReleaseDelta> deltas;
