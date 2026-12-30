@@ -76,7 +76,7 @@ def write_native_archive(seven_zip, source, archive, *, stored_resource=None):
 
 
 def write_delivery(seven_zip, work, payload, browser_version, runtime_count,
-                   digest, key_path, hosted_key, *, bridge=False):
+                   digest, key_path, hosted_key, *, bridge=False, filters=True):
     install_version = ".".join(browser_version.split(".")[:3]) + "-dev." + browser_version.split(".")[3]
     files = [{"path": item.relative_to(payload).as_posix(),
               "sha256": digest(item), "size": item.stat().st_size}
@@ -90,7 +90,8 @@ def write_delivery(seven_zip, work, payload, browser_version, runtime_count,
     with tempfile.TemporaryDirectory(prefix="delivery-archive-", dir=work) as workspace:
         temporary = Path(workspace) / archive.name
         native = BRIDGE_ARCHIVE if bridge else NATIVE_ARCHIVE
-        run_7z(seven_zip, payload, *command, "-mx=3", f"-x!{native}", temporary, ".")
+        run_7z(seven_zip, payload, *command, "-mx=3", *(() if filters else ("-mf=off",)),
+               f"-x!{native}", temporary, ".")
         run_7z(seven_zip, payload, *command, "-mx=0", temporary, native)
         entries = {entry["Path"]: entry for entry in archive_files(seven_zip, temporary)}
         if (set(entries) != {entry["path"] for entry in files} or

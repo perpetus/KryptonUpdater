@@ -1,5 +1,6 @@
 #include "krypton/updater/windows/signed_update_service.hpp"
 
+#include "krypton/updater/build_target.hpp"
 #include "krypton/updater/content_release.hpp"
 #include "krypton/updater/windows/canonical_payload.hpp"
 #include "krypton/updater/windows/content_update.hpp"

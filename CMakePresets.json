@@ -36,6 +36,23 @@
         "lhs": "${hostSystemName}",
         "rhs": "Windows"
       }
+    },
+    {
+      "name": "windows-arm64",
+      "displayName": "Windows on ARM (MSVC, cross-compiled)",
+      "inherits": "windows",
+      "cacheVariables": {
+        "KR_PROCESSOR": "arm64",
+        "KR_BUILD_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "windows-arm64-offline",
+      "displayName": "Windows on ARM offline installer",
+      "inherits": "windows-arm64",
+      "cacheVariables": {
+        "KR_REQUIRE_OFFLINE": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -52,6 +69,16 @@
     {
       "name": "windows-offline-release",
       "configurePreset": "windows-offline",
+      "configuration": "Release"
+    },
+    {
+      "name": "windows-arm64-release",
+      "configurePreset": "windows-arm64",
+      "configuration": "Release"
+    },
+    {
+      "name": "windows-arm64-offline-release",
+      "configurePreset": "windows-arm64-offline",
       "configuration": "Release"
     }
   ],

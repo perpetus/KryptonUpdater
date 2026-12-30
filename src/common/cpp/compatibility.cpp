@@ -6,6 +6,7 @@
 namespace kr::updater {
 namespace {
 
+#if !defined(_M_ARM64)
 constexpr std::uint32_t Bit(unsigned index) noexcept { return 1u << index; }
 
 struct Instruction {
@@ -23,15 +24,8 @@ constexpr std::array kLeaf1Instructions{
 constexpr std::array kLeaf7Instructions{Instruction{Bit(3), "BMI1"},
                                         Instruction{Bit(8), "BMI2"}};
 
-} // namespace
-
 std::expected<void, CompatibilityFailure>
-EvaluateBrowserCompatibility(const SystemCapabilities &system) noexcept {
-  if (system.windows_major < kMinimumWindowsMajor ||
-      (system.windows_major == kMinimumWindowsMajor &&
-       system.windows_build < kMinimumWindowsBuild))
-    return std::unexpected(
-        CompatibilityFailure{CompatibilityIssue::kWindowsVersion, {}});
+CheckInstructions(const SystemCapabilities &system) noexcept {
   if ((system.cpu_leaf1_ecx & Bit(28)) == 0)
     return std::unexpected(
         CompatibilityFailure{CompatibilityIssue::kCpuInstruction, "AVX"});
@@ -56,6 +50,29 @@ EvaluateBrowserCompatibility(const SystemCapabilities &system) noexcept {
         CompatibilityFailure{CompatibilityIssue::kCpuInstruction, "LZCNT"});
   return {};
 }
+#endif
+
+} // namespace
+
+std::expected<void, CompatibilityFailure>
+EvaluateBrowserCompatibility(const SystemCapabilities &system) noexcept {
+  if (system.windows_major < kMinimumWindowsMajor ||
+      (system.windows_major == kMinimumWindowsMajor &&
+       system.windows_build < kMinimumWindowsBuild))
+    return std::unexpected(
+        CompatibilityFailure{CompatibilityIssue::kWindowsVersion, {}});
+#if defined(_M_ARM64)
+  // The ARM build uses only what every ARM64 processor for Windows has.
+  return {};
+#else
+  const auto processor = CheckInstructions(system);
+  // Windows on ARM translates x64 programs, but not always these instructions.
+  if (!processor && system.arm64_machine)
+    return std::unexpected(
+        CompatibilityFailure{CompatibilityIssue::kArm64Machine, {}});
+  return processor;
+#endif
+}
 
 std::string CompatibilityErrorMessage(const CompatibilityFailure &failure) {
   constexpr std::string_view introduction =
@@ -76,6 +93,11 @@ std::string CompatibilityErrorMessage(const CompatibilityFailure &failure) {
         "{}Windows is not providing the AVX register support required by "
         "this AVX2 build. Your system or virtual machine must support "
         "saving both XMM and YMM registers.",
+        introduction);
+  case CompatibilityIssue::kArm64Machine:
+    return std::format(
+        "{}This version is for Intel and AMD processors, and this PC has an "
+        "ARM processor. Please install Krypton for ARM64 instead.",
         introduction);
   }
   return std::string(introduction);

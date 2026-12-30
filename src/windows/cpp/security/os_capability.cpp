@@ -32,6 +32,24 @@ RTL_OSVERSIONINFOW QueryRealOSVersion() noexcept {
   return osvi;
 }
 
+bool IsArm64Machine() noexcept {
+#if defined(_M_ARM64)
+  return true;
+#else
+  // Looked up by name, because Windows versions that only get the message about
+  // an unsupported system may lack it.
+  using IsWow64Process2Fn = BOOL(WINAPI *)(HANDLE, USHORT *, USHORT *);
+  const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+  const auto query = kernel ? reinterpret_cast<IsWow64Process2Fn>(
+                                  GetProcAddress(kernel, "IsWow64Process2"))
+                            : nullptr;
+  USHORT process = IMAGE_FILE_MACHINE_UNKNOWN;
+  USHORT machine = IMAGE_FILE_MACHINE_UNKNOWN;
+  return query && query(GetCurrentProcess(), &process, &machine) &&
+         machine == IMAGE_FILE_MACHINE_ARM64;
+#endif
+}
+
 } // namespace
 
 uint32_t GetWindowsBuildNumber() noexcept {
@@ -47,6 +65,7 @@ SystemCapabilities QuerySystemCapabilities() noexcept {
   SystemCapabilities result;
   result.windows_major = version.dwMajorVersion;
   result.windows_build = version.dwBuildNumber;
+  result.arm64_machine = IsArm64Machine();
 #if defined(_M_X64) || defined(_M_IX86)
   int cpu[4]{};
   __cpuid(cpu, 0);

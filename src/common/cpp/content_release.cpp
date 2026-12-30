@@ -1,4 +1,5 @@
 #include "krypton/updater/content_release.hpp"
+#include "krypton/updater/build_target.hpp"
 #include "krypton/updater/content_paths.hpp"
 
 #include "krypton/updater/manifest_verifier.hpp"
@@ -6,6 +7,7 @@
 
 #include <Poco/JSON/Array.h>
 
+#include <algorithm>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -41,8 +43,7 @@ bool IsContentPathSafe(std::string_view path) {
 }
 
 bool IsContentPrerequisite(std::string_view path) {
-  return path == "prerequisites/vc_redist.x64.exe" ||
-         path == "prerequisites/WindowsAppRuntimeInstall-x64.exe";
+  return std::ranges::contains(kPrerequisiteInstallers, path);
 }
 
 namespace {
@@ -89,7 +90,7 @@ std::vector<ContentPrerequisite>
 ParsePrerequisites(const Poco::JSON::Object &root,
                    const ManifestVerifier &inventory) {
   const auto list = root.getArray("prerequisites");
-  if (!list || list->size() != 2)
+  if (!list || list->size() != kPrerequisiteInstallers.size())
     throw std::runtime_error("The signed prerequisite list is incomplete.");
   std::set<std::string> names;
   std::vector<ContentPrerequisite> result;
@@ -165,6 +166,9 @@ ParseContentRelease(std::string_view json, std::string_view repository,
     ContentRelease release;
     release.transport =
         release_fields::ParseCommon(*root, 2, repository, now, allow_expired);
+    if (root->optValue<std::string>(
+            "processor", std::string(kUnnamedProcessor)) != kBuildProcessor)
+      return std::unexpected("The signed release is for another processor.");
     const auto target_version = ParseBrowserVersion(release.transport.version);
     const auto [inventory, error] =
         ManifestVerifier::ParseJson(release.transport.package_manifest);

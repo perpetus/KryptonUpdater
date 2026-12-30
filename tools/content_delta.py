@@ -12,6 +12,7 @@ import tempfile
 import time
 
 from delivery_archives import BRIDGE_ARCHIVE, NATIVE_ARCHIVE, archive_files, run_7z
+from release_targets import TARGETS
 
 
 MAX_UNPACKED = 256 * 1024**2
@@ -31,8 +32,7 @@ EARLIER_NAMES = {
     ("version", "krypton.dll"): ("version", "chrome.dll"),
     ("version", "ui_legacy.dll"): ("version", "krypton_ui.dll"),
 }
-PREREQUISITES = {"prerequisites/WindowsAppRuntimeInstall-x64.exe",
-                 "prerequisites/vc_redist.x64.exe"}
+PREREQUISITES = {path for target in TARGETS.values() for path in target.prerequisite_paths()}
 
 
 def digest(path):

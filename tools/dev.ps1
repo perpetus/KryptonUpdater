@@ -11,6 +11,10 @@ param(
   [ValidateSet('Debug', 'Release')]
   [string]$Config = 'Debug',
 
+  # ARM programs are cross-compiled here and run only on an ARM PC.
+  [ValidateSet('x64', 'arm64')]
+  [string]$Processor = 'x64',
+
   [string]$Preset = 'windows',
   [string]$OfflinePayload,
   [string]$OfflineManifest,
@@ -22,6 +26,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+if ($Processor -ne 'x64' -and $Preset -notlike "windows-$Processor*") {
+  $Preset = $Preset -replace '^windows', "windows-$Processor"
+}
 $buildDir = Join-Path $root "out/build/$Preset"
 $buildPreset = "$Preset-$($Config.ToLower())"
 
@@ -41,7 +48,12 @@ function Get-VcpkgToolchain {
 $vcpkgInfo = Get-VcpkgToolchain
 
 function Enter-DevShell {
-  if ($env:VSCMD_VER) { return }
+  if ($env:VSCMD_VER) {
+    if ($env:VSCMD_ARG_TGT_ARCH -ne $Processor) {
+      throw "This developer shell targets $($env:VSCMD_ARG_TGT_ARCH). Start from a plain shell to build for $Processor."
+    }
+    return
+  }
 
   $vswhere = Get-Command vswhere.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
   if (-not $vswhere) {
@@ -54,13 +66,14 @@ function Enter-DevShell {
 
   if (-not $vswhere) { throw 'Visual Studio was not found (no vswhere.exe).' }
   $vs = & $vswhere -latest -prerelease -products * `
-    -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-  if (-not $vs) { throw 'No Visual Studio installation with the C++ x64 tools was found.' }
+    -requires $(if ($Processor -eq 'arm64') { 'Microsoft.VisualStudio.Component.VC.Tools.ARM64' }
+      else { 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' }) -property installationPath
+  if (-not $vs) { throw "No Visual Studio installation with the C++ $Processor tools was found." }
   $installerDir = Split-Path -Parent $vswhere
   if ($installerDir -notin ($env:PATH -split ';')) { $env:PATH = "$installerDir;$env:PATH" }
   Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
   Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation `
-    -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+    -DevCmdArguments "-arch=$Processor -host_arch=x64" | Out-Null
 }
 
 Enter-DevShell
@@ -82,7 +95,7 @@ if ($PSBoundParameters.ContainsKey('OfflineSignature')) {
 }
 if ($vcpkgInfo) {
   $cmakeArgs += "-DCMAKE_TOOLCHAIN_FILE=$($vcpkgInfo.Toolchain)"
-  $cmakeArgs += "-DVCPKG_TARGET_TRIPLET=x64-windows-static"
+  $cmakeArgs += "-DVCPKG_TARGET_TRIPLET=$Processor-windows-static"
 }
 
 Push-Location $root

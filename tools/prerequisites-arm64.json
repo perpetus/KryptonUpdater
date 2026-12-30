@@ -1,0 +1,9 @@
+{
+  "windows_app_runtime": {
+    "release": 131079,
+    "version": "2.7.0.0",
+    "filename": "WindowsAppRuntimeInstall-arm64.exe",
+    "url": "https://aka.ms/windowsappsdk/2.7/2.7.0/windowsappruntimeinstall-arm64.exe",
+    "sha256": "a29130adb909c4ca340a30bd184cd96e216797eddf8faa90e16da0be8f74bf00"
+  }
+}

@@ -4,8 +4,6 @@
 
 namespace kr::updater {
 
-inline constexpr char kContentReleaseMetadata[] =
-    "KryptonUpdate-v2-win-x64.json";
 inline constexpr char kContentDeltaAlgorithm[] = "zucchini-files-v1";
 inline constexpr std::uint64_t kMaxContentDeltaUnpacked = 256ull * 1024 * 1024;
 inline constexpr std::uint64_t kMaxCanonicalPayload = 2ull * 1024 * 1024 * 1024;

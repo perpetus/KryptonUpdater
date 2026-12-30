@@ -1,5 +1,6 @@
 #include "krypton/updater/windows/prerequisites.hpp"
 
+#include "krypton/updater/build_target.hpp"
 #include "krypton/updater/manifest_verifier.hpp"
 #include "krypton/updater/windows/authenticode_verifier.hpp"
 #include "krypton/updater/windows/release_security.hpp"
@@ -286,23 +287,24 @@ EnsureBrowserPrerequisites(const std::filesystem::path &payload_directory,
     return std::unexpected(
         "The package is missing its Windows prerequisite requirements.");
   }
-  const auto minimum =
-      ParseVersion(ProfileValue(metadata, L"VisualCpp", L"MinimumVersion"));
+  std::vector<PrerequisiteRequirement> requirements;
+  if constexpr (!kVisualCppInstaller.empty()) {
+    const auto minimum =
+        ParseVersion(ProfileValue(metadata, L"VisualCpp", L"MinimumVersion"));
+    if (!minimum)
+      return std::unexpected("The package has invalid Windows prerequisites.");
+    requirements.push_back({PrerequisiteKind::kVisualCpp,
+                            payload / kVisualCppInstaller, *minimum, 0});
+  }
   const auto release =
       ParseNumber(ProfileValue(metadata, L"WindowsAppRuntime", L"MajorMinor"));
   const auto runtime_minimum = ParseVersion(
       ProfileValue(metadata, L"WindowsAppRuntime", L"MinimumVersion"));
-  if (!minimum || !release || *release == 0 || !runtime_minimum)
+  if (!release || *release == 0 || !runtime_minimum)
     return std::unexpected("The package has invalid Windows prerequisites.");
-
-  const std::array requirements{
-      PrerequisiteRequirement{PrerequisiteKind::kVisualCpp,
-                              payload / "prerequisites/vc_redist.x64.exe",
-                              *minimum, 0},
-      PrerequisiteRequirement{
-          PrerequisiteKind::kWindowsAppRuntime,
-          payload / "prerequisites/WindowsAppRuntimeInstall-x64.exe",
-          *runtime_minimum, *release}};
+  requirements.push_back({PrerequisiteKind::kWindowsAppRuntime,
+                          payload / kWindowsAppRuntimeInstaller,
+                          *runtime_minimum, *release});
   if (operations && (!operations->is_available || !operations->install))
     return std::unexpected("The prerequisite installer is unavailable.");
   const auto available = [&](const PrerequisiteRequirement &requirement) {

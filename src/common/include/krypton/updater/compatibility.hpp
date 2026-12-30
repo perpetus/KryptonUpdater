@@ -18,9 +18,16 @@ struct SystemCapabilities {
   std::uint32_t cpu_leaf7_ebx = 0;
   std::uint32_t cpu_extended_leaf1_ecx = 0;
   std::uint64_t enabled_xstate = 0;
+  // Windows itself runs on ARM64, whatever this program was built for.
+  bool arm64_machine = false;
 };
 
-enum class CompatibilityIssue { kWindowsVersion, kCpuInstruction, kAvxState };
+enum class CompatibilityIssue {
+  kWindowsVersion,
+  kCpuInstruction,
+  kAvxState,
+  kArm64Machine
+};
 
 struct CompatibilityFailure {
   CompatibilityIssue issue;

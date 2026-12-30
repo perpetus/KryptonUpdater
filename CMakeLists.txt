@@ -15,8 +15,12 @@ if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
   endif()
 endif()
 
+set(KR_PROCESSOR "x64" CACHE STRING "Processor the programs run on: x64 or arm64")
+if(NOT KR_PROCESSOR MATCHES "^(x64|arm64)$")
+  message(FATAL_ERROR "KR_PROCESSOR must be x64 or arm64")
+endif()
 if(NOT DEFINED VCPKG_TARGET_TRIPLET)
-  set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "")
+  set(VCPKG_TARGET_TRIPLET "${KR_PROCESSOR}-windows-static" CACHE STRING "")
 endif()
 
 if(CMAKE_TOOLCHAIN_FILE AND EXISTS "${CMAKE_TOOLCHAIN_FILE}")
@@ -29,6 +33,10 @@ project(KryptonUpdater
   LANGUAGES C CXX)
 
 if(MSVC)
+  string(TOLOWER "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}" KR_COMPILER_PROCESSOR)
+  if(NOT KR_COMPILER_PROCESSOR STREQUAL KR_PROCESSOR)
+    message(FATAL_ERROR "The developer shell targets ${KR_COMPILER_PROCESSOR}, but KR_PROCESSOR is ${KR_PROCESSOR}")
+  endif()
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
@@ -101,6 +109,12 @@ if(NOT EXISTS "${KR_ZUCCHINI_EXECUTABLE}")
   message(FATAL_ERROR "Build KryptonPatch.exe in the existing Chromium graph before building the updater")
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${KR_ZUCCHINI_EXECUTABLE}")
+# The updater runs the embedded helper, so both need the same processor.
+include(cmake/PeMachine.cmake)
+kr_pe_processor("${KR_ZUCCHINI_EXECUTABLE}" KR_ZUCCHINI_PROCESSOR)
+if(NOT KR_ZUCCHINI_PROCESSOR STREQUAL KR_PROCESSOR)
+  message(FATAL_ERROR "KryptonPatch.exe is for ${KR_ZUCCHINI_PROCESSOR}, not ${KR_PROCESSOR}: ${KR_ZUCCHINI_EXECUTABLE}")
+endif()
 file(SHA256 "${KR_ZUCCHINI_EXECUTABLE}" KR_ZUCCHINI_SHA256)
 file(TO_CMAKE_PATH "${KR_ZUCCHINI_EXECUTABLE}" KR_ZUCCHINI_RESOURCE)
 

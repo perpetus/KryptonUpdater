@@ -9,10 +9,10 @@ import time
 
 from content_delta import create_content_delta, digest
 from release_signing import add_key_arguments, read_signing_key, signature
+from release_targets import TARGETS, add_processor_argument
 
 
 REPOSITORY = "perpetus/krypton-windows"
-CONTENT_METADATA = "KryptonUpdate-v2-win-x64.json"
 LEGACY_METADATA = "KryptonUpdate-win-x64.json"
 BRIDGE_VERSION = "0.22.6.3"
 
@@ -98,14 +98,14 @@ def signed_stored_payload(package):
             "signature": Path(f"{staged}.sig").read_bytes().hex()}
 
 
-def prepare_deltas(bases, package, output, zucchini):
+def prepare_deltas(bases, package, output, zucchini, processor):
     version = package["browser_version"]
     deltas = []
     for base in bases:
         _, base_manifest = signed_inputs(base)
         identity = digest(base_manifest)
         base_version = base["browser_version"]
-        name = f"KryptonUpdate-payload-{base_version}-{identity[:12]}-to-{version}-win-x64.delta"
+        name = f"KryptonUpdate-payload-{base_version}-{identity[:12]}-to-{version}-win-{processor}.delta"
         patch = output / name
         unpacked, base_files = create_content_delta(base, package, patch, zucchini)
         if patch.stat().st_size >= Path(package["archive"]).stat().st_size:
@@ -118,6 +118,7 @@ def prepare_deltas(bases, package, output, zucchini):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_processor_argument(parser)
     parser.add_argument("--package-json", type=Path, required=True)
     parser.add_argument("--base-package-json", type=Path, action="append", default=[])
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -127,11 +128,14 @@ def main():
     parser.add_argument("--without-delta", action="store_true")
     parser.add_argument("--validation-dir", type=Path,
                         help="Private output for the first release's unpublished v2 delta")
-    bridge = parser.add_mutually_exclusive_group(required=True)
+    bridge = parser.add_mutually_exclusive_group()
     bridge.add_argument("--bridge-package", type=Path)
     bridge.add_argument("--previous-bridge-metadata", type=Path)
     add_key_arguments(parser)
     args = parser.parse_args()
+    target = TARGETS[args.processor]
+    if target.has_bridge != bool(args.bridge_package or args.previous_bridge_metadata):
+        parser.error("The legacy bridge belongs to every x64 release and to no other")
     if not 2 <= args.sequence < 2**63 or len(args.base_package_json) > 4:
         parser.error("Expected a positive signed sequence and at most four bases")
     if not args.without_delta and not args.base_package_json:
@@ -152,27 +156,28 @@ def main():
     package = read_json(args.package_json)
     archive, manifest = signed_inputs(package)
     version = package["browser_version"]
-    if bool(args.bridge_package) != (version == BRIDGE_VERSION):
+    if target.has_bridge and bool(args.bridge_package) != (version == BRIDGE_VERSION):
         raise ValueError("Build a bridge package only for the original bridge release")
     now = int(time.time())
-    full = args.output_dir / f"KryptonUpdate-{version}-win-x64.7z"
+    full = args.output_dir / f"KryptonUpdate-{version}-win-{target.processor}.7z"
     shutil.copyfile(archive, full)
     files = [full.name]
     bases = [read_json(path) for path in args.base_package_json]
     deltas = []
     if version != BRIDGE_VERSION and not args.without_delta:
-        deltas = prepare_deltas(bases, package, args.output_dir, args.zucchini)
+        deltas = prepare_deltas(bases, package, args.output_dir, args.zucchini, target.processor)
         files.extend(item["name"] for item in deltas)
     content = metadata(2, version, asset(full), deltas, manifest, args.sequence, now)
+    # Releases that don't name their processor are for x64, like all from before ARM.
+    if target.processor != "x64":
+        content["processor"] = target.processor
     runtime_manifest = Path(args.package_json).parent / "chromium-files.manifest.json"
     content["installed_inventory_sha256"] = digest(runtime_manifest)
     if deltas:
         content["stored_payload"] = signed_stored_payload(package)
     entries = {item["path"]: item for item in read_json(manifest)["files"]}
-    pins = read_json(Path(__file__).with_name("prerequisites.json"))
     content["prerequisites"] = []
-    for key in ("windows_app_runtime", "visual_cpp"):
-        pin = pins[key]
+    for pin in target.pinned_prerequisites():
         path = f"prerequisites/{pin['filename']}"
         entry = entries[path]
         if entry["sha256"] != pin["sha256"]:
@@ -180,24 +185,27 @@ def main():
         content["prerequisites"].append({**entry, "url": pin["url"]})
     if args.validation_dir and version == BRIDGE_VERSION and not args.without_delta:
         args.validation_dir.mkdir(parents=True, exist_ok=False)
-        validation_deltas = prepare_deltas(bases, package, args.validation_dir, args.zucchini)
+        validation_deltas = prepare_deltas(bases, package, args.validation_dir, args.zucchini,
+                                           target.processor)
         validation = {**content, "sequence": args.sequence - 1, "deltas": validation_deltas,
                       "stored_payload": signed_stored_payload(package)}
         shutil.copyfile(full, args.validation_dir / full.name)
-        write_metadata(args.validation_dir, CONTENT_METADATA, validation, args, hosted_key)
+        write_metadata(args.validation_dir, target.metadata, validation, args, hosted_key)
         (args.validation_dir / "validation-only.json").write_text(json.dumps({
             "publication": "never", "reason": "No installed pre-bridge worker reads the v2 manifest",
             "assets": [item["name"] for item in validation_deltas]}, indent=2) + "\n", encoding="utf-8")
+    v1 = None
     if args.bridge_package:
         v1, bridge_files = create_bridge(args, bases[0] if bases else None, now)
         files.extend(bridge_files)
-    else:
+    elif target.has_bridge:
         v1 = refresh_bridge(args.previous_bridge_metadata, args.sequence - 1, now)
-    files.extend(write_metadata(args.output_dir, CONTENT_METADATA, content, args, hosted_key))
-    files.extend(write_metadata(args.output_dir, LEGACY_METADATA, v1, args, hosted_key))
+    files.extend(write_metadata(args.output_dir, target.metadata, content, args, hosted_key))
+    if v1:
+        files.extend(write_metadata(args.output_dir, LEGACY_METADATA, v1, args, hosted_key))
     plan = {"repository": REPOSITORY, "tag": "v" + version, "assets": files,
             "source_package": str(args.package_json.resolve()), "sequence": args.sequence,
-            "metadata": CONTENT_METADATA}
+            "metadata": target.metadata}
     (args.output_dir / "release-assets.json").write_text(json.dumps(plan, indent=2) + "\n",
                                                         encoding="utf-8")
     print(json.dumps(plan, indent=2))

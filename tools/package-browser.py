@@ -13,6 +13,7 @@ import subprocess
 
 from delivery_archives import NATIVE_ARCHIVE, write_bridge, write_delivery, write_native_archive, write_stored_target
 from release_signing import add_key_arguments, read_signing_key, signature
+from release_targets import TARGETS, add_processor_argument
 from runtime_fonts import FONT_FILES, verify_fonts
 
 
@@ -106,6 +107,7 @@ def extract_resource(executable, resource_id, destination):
 
 def stage(args):
     hosted_key = read_signing_key(args.signing_key_stdin)
+    target = TARGETS[args.processor]
     browser = args.browser_dir.resolve(strict=True)
     work = args.work_dir.resolve(strict=True)
     browser_version = file_version(browser / "krypton.exe")
@@ -116,6 +118,11 @@ def stage(args):
             raise ValueError(f"{name} must carry browser file version {browser_version}")
         if file_version(path, product=True) != engine_version:
             raise ValueError(f"{name} must carry browser engine version {engine_version}")
+    runtime_loader = "Microsoft.WindowsAppRuntime.Bootstrap.dll"
+    target.require_programs(
+        *(browser / name for name in ("krypton.exe", "krypton.dll", "setup.exe",
+                                      runtime_loader, *target.interfaces)),
+        args.updater, args.uninstaller)
     payload = work / "payload"
     payload.mkdir()
     source = work / "chromium-payload"
@@ -137,16 +144,16 @@ def stage(args):
         shutil.copy2(src, destination)
 
     for section in rules.sections():
-        for pattern, target in rules.items(section):
+        for pattern, folder in rules.items(section):
             if pattern.lower() in ("winsparkle.dll", "helium_update_helper.exe"):
                 continue
             if pattern.lower().endswith((".pdb", ".lib", ".exp", ".obj")):
                 continue
-            target = target.replace("%(VersionDir)s", browser_version)
-            target = target.replace("%(ChromeDir)s", "").replace("\\", "/").strip("/")
-            relative = Path(target)
+            folder = folder.replace("%(VersionDir)s", browser_version)
+            folder = folder.replace("%(ChromeDir)s", "").replace("\\", "/").strip("/")
+            relative = Path(folder)
             if relative.is_absolute() or ".." in relative.parts:
-                raise ValueError(f"Unsafe distribution target: {target}")
+                raise ValueError(f"Unsafe distribution target: {folder}")
             glob = f"{browser_version}.manifest" if pattern == "*.*.*.*.manifest" else pattern
             for item in browser.glob(glob.replace("\\", "/")):
                 if item.is_file():
@@ -159,9 +166,9 @@ def stage(args):
                           / "chrome/browser/extensions/default_extensions/external_extensions.json")
     if not extensions.is_file() and default_extensions.is_file():
         copy(default_extensions, extensions)
-    # The browser loads one of the two interfaces and offers the other in
-    # Settings, so both always ship.
-    for name in ("ui.dll", "ui_legacy.dll", "Microsoft.WindowsAppRuntime.Bootstrap.dll"):
+    # The browser loads one interface and offers the others in Settings, so all
+    # that exist for this processor ship.
+    for name in (*target.interfaces, runtime_loader):
         copy(browser / name, version / name)
     verify_fonts(browser)
     for name in FONT_FILES:
@@ -267,18 +274,22 @@ def stage(args):
 
     # The baseline setup can probe the browser framework before launching the
     # AVX2-compiled native setup, without loading or running the browser itself.
-    copy(browser / "Microsoft.WindowsAppRuntime.Bootstrap.dll",
-         payload / "Microsoft.WindowsAppRuntime.Bootstrap.dll")
-    for name in ("requirements.manifest", "vc_redist.x64.exe", "WindowsAppRuntimeInstall-x64.exe"):
+    copy(browser / runtime_loader, payload / runtime_loader)
+    for name in ("requirements.manifest",
+                 *(pin["filename"] for pin in target.pinned_prerequisites())):
         copy(args.prerequisites_dir / name, payload / "prerequisites" / name)
 
+    # The updater can't undo the filter that 7-Zip picks for ARM programs.
     result = write_delivery(args.seven_zip, work, payload, browser_version,
-                            len(runtime_files), digest, args.key_path, hosted_key)
+                            len(runtime_files), digest, args.key_path, hosted_key,
+                            filters=target.processor == "x64")
     if args.stored_delta_target:
         result["stored_target"] = write_stored_target(
             args.seven_zip, work, source, result, digest, args.key_path, hosted_key)
         (work / "package.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     if args.bridge:
+        if not target.has_bridge:
+            raise ValueError(f"No installation for {target.processor} needs the legacy archive")
         write_bridge(args.seven_zip, work, source, payload, browser_version,
                      len(runtime_files), digest, args.key_path, hosted_key)
     print(json.dumps(result))
@@ -291,6 +302,7 @@ def main():
     for name in ("browser-dir", "work-dir", "uninstaller", "updater", "prerequisites-dir",
                  "krypton-rs-dir"):
         staging.add_argument("--" + name, type=Path, required=True)
+    add_processor_argument(staging)
     staging.add_argument("--seven-zip", default="7z")
     staging.add_argument("--bridge", action="store_true",
                          help="Also build the one-time legacy delivery archive")
